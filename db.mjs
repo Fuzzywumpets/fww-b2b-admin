@@ -1781,9 +1781,23 @@ export function getCustomersCountInCache() {
 // out of the customer unpaid-balance total until the next full sync overwrote it.
 // DEPENDS: readers that lowercase for display (order badge class in server.mjs) normalize on read
 // and are unaffected. Do not remove without giving the readers case-insensitive comparisons.
+//
+// STALE-GUARD (2026-12-04): a payload whose Shopify updated_at is OLDER than the cached row's is
+// ignored. Before this the write was a blind INSERT OR REPLACE, so on 2026-12-04 Shopify's late
+// webhook retries after the VPS outage overwrote 2 newer cached rows with older payloads. The
+// compare-and-write is ONE statement (ON CONFLICT ... DO UPDATE ... WHERE), so the check is made
+// against the row as it is at write time, not as it was when the payload was read (a poller page
+// fetched before a webhook landed cannot clobber it either).
+// INVARIANT(S): equal updated_at WRITES (same Shopify version; a re-sync may carry fields the other
+// writer lacks). A null updated_at on either side WRITES (freshness unknown; Shopify always sends it,
+// so this is only hand-made/test rows) — the pre-guard behaviour. The DO UPDATE list must name EVERY
+// column the INSERT names, or a stale-free update would keep old values REPLACE used to reset.
+// Returns true when the row was inserted/updated, false when the payload was stale and skipped.
+// DEPENDS: upsertOrderAndLineItemsCache (below) skips the line items when this returns false; the
+// webhook (server.mjs) and both backfill scripts write orders through it.
 export function upsertOrderCache(o) {
-  db.prepare(`
-    INSERT OR REPLACE INTO orders_cache
+  const info = db.prepare(`
+    INSERT INTO orders_cache
     (shopify_id, gid, name, customer_shopify_id, created_at, updated_at, processed_at,
      cancelled_at, closed_at, financial_status, fulfillment_status, display_financial_status,
      display_fulfillment_status, total_price, subtotal_price, total_tax, total_shipping,
@@ -1791,6 +1805,27 @@ export function upsertOrderCache(o) {
      shipping_address_json, billing_address_json, customer_email, customer_phone,
      fulfillments_json, refunds_json, metafields_json, current_total, current_subtotal, synced_at)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    ON CONFLICT(shopify_id) DO UPDATE SET
+      gid = excluded.gid, name = excluded.name, customer_shopify_id = excluded.customer_shopify_id,
+      created_at = excluded.created_at, updated_at = excluded.updated_at,
+      processed_at = excluded.processed_at, cancelled_at = excluded.cancelled_at,
+      closed_at = excluded.closed_at, financial_status = excluded.financial_status,
+      fulfillment_status = excluded.fulfillment_status,
+      display_financial_status = excluded.display_financial_status,
+      display_fulfillment_status = excluded.display_fulfillment_status,
+      total_price = excluded.total_price, subtotal_price = excluded.subtotal_price,
+      total_tax = excluded.total_tax, total_shipping = excluded.total_shipping,
+      total_discounts = excluded.total_discounts, total_refunded = excluded.total_refunded,
+      currency = excluded.currency, tags = excluded.tags, source_name = excluded.source_name,
+      channel_name = excluded.channel_name, note = excluded.note,
+      shipping_address_json = excluded.shipping_address_json,
+      billing_address_json = excluded.billing_address_json,
+      customer_email = excluded.customer_email, customer_phone = excluded.customer_phone,
+      fulfillments_json = excluded.fulfillments_json, refunds_json = excluded.refunds_json,
+      metafields_json = excluded.metafields_json, current_total = excluded.current_total,
+      current_subtotal = excluded.current_subtotal, synced_at = excluded.synced_at
+    WHERE excluded.updated_at IS NULL OR orders_cache.updated_at IS NULL
+       OR excluded.updated_at >= orders_cache.updated_at
   `).run(
     o.shopify_id, o.gid, o.name || null, o.customer_shopify_id || null,
     o.created_at || null, o.updated_at || null, o.processed_at || null,
@@ -1814,6 +1849,21 @@ export function upsertOrderCache(o) {
     o.current_subtotal != null ? o.current_subtotal : null,
     Date.now()
   );
+  return info.changes > 0;
+}
+
+// WHAT: writes one order row and, only if that write was not skipped as stale, its line items — in
+// one transaction, so a stale redelivery cannot replace the newer line set while its order row was
+// rejected, and a reader never sees a new order row next to old lines.
+// INVARIANT(S): lineItems empty/missing => the cached lines are left alone (callers only had lines
+// to write when the payload carried them). Returns upsertOrderCache's boolean.
+// DEPENDS: server.mjs orders/* webhook, scripts/backfill-shopify.mjs, scripts/backfill-orders-per-customer.mjs.
+export function upsertOrderAndLineItemsCache(order, lineItems) {
+  return db.transaction(() => {
+    const wrote = upsertOrderCache(order);
+    if (wrote && lineItems && lineItems.length) upsertOrderLineItemsCache(order.shopify_id, lineItems);
+    return wrote;
+  })();
 }
 
 // WHAT: write-through of ONE field pair — financial_status + display_financial_status — onto an order whose status we

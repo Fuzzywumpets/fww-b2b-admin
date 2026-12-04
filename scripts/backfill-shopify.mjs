@@ -25,8 +25,7 @@ const require = createRequire(import.meta.url);
 const dbPath = path.join(__dirname, '..', 'db.mjs');
 const {
   upsertCustomerCache,
-  upsertOrderCache,
-  upsertOrderLineItemsCache,
+  upsertOrderAndLineItemsCache,
   upsertProductCache,
   getSyncState,
   setSyncState,
@@ -317,10 +316,9 @@ async function backfillOrders() {
       return { order, lineItems };
     },
     upsertFn: ({ order, lineItems }) => {
-      upsertOrderCache(order);
-      if (lineItems.length > 0) {
-        upsertOrderLineItemsCache(order.shopify_id, lineItems);
-      }
+      // STALE-GUARD (2026-12-04): skips the row AND its lines when the cache already holds a newer
+      // updated_at (e.g. a webhook landed while this backfill was paging). DEPENDS: db.mjs.
+      upsertOrderAndLineItemsCache(order, lineItems);
     },
   });
 
