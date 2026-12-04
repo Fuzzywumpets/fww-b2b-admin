@@ -6,8 +6,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const db = (await import(path.join('/home/alexa/projects/fww-b2b-admin', 'db.mjs')));
 const {
-  upsertOrderCache,
-  upsertOrderLineItemsCache,
+  upsertOrderAndLineItemsCache,
   listCustomersFromCache,
 } = db;
 
@@ -100,7 +99,7 @@ async function fetchOrdersForCustomer(customerGid) {
       const customerSId = o.customer?.id ? o.customer.id.split('/').pop() : null;
       const created = new Date(o.createdAt).getTime();
       const updated = o.updatedAt ? new Date(o.updatedAt).getTime() : null;
-      upsertOrderCache({
+      const orderRow = {
         shopify_id: shopifyId,
         gid: o.id,
         name: o.name,
@@ -133,7 +132,7 @@ async function fetchOrdersForCustomer(customerGid) {
         refunds_json: null,
         metafields_json: null,
         synced_at: Date.now()
-      });
+      };
       // Line items
       const items = (o.lineItems?.edges || []).map(li => {
         const n = li.node;
@@ -162,7 +161,9 @@ async function fetchOrdersForCustomer(customerGid) {
           synced_at: Date.now()
         };
       });
-      if (items.length) upsertOrderLineItemsCache(shopifyId, items);
+      // STALE-GUARD (2026-12-04): row and lines are skipped together when the cache already holds a
+      // newer updated_at (e.g. a webhook landed while this backfill was paging). DEPENDS: db.mjs.
+      upsertOrderAndLineItemsCache(orderRow, items);
       total++;
     }
     if (!orders.pageInfo.hasNextPage) break;

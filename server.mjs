@@ -29,7 +29,7 @@ import {
   createImpersonationNonce, consumeImpersonationNonce, gcImpersonationNonces,
   createPartialInvoice, getPartialInvoices, getNextInvoiceLetter,
   getOrderHistory,
-  upsertCustomerCache, upsertOrderCache, setOrderFinancialStatusInCache, upsertOrderLineItemsCache, upsertProductCache,
+  upsertCustomerCache, upsertOrderCache, upsertOrderAndLineItemsCache, setOrderFinancialStatusInCache, upsertProductCache,
   getOrdersFromCache, getOrderFromCache, getOrderSpendFromCache, getCustomerFromCache,
   getCustomersCountInCache, getOrdersCountInCache, getProductsCountInCache,
   getSyncState, setSyncState, getAllInvoicesForList, getPartialInvoicesAll,
@@ -13808,7 +13808,7 @@ app.post('/webhooks/shopify', (req, res) => {
         const o = payload;
         const shopifyId = String(o.id);
         const custId = o.customer?.id ? String(o.customer.id) : null;
-        upsertOrderCache({
+        const orderRow = {
           shopify_id: shopifyId,
           gid: `gid://shopify/Order/${shopifyId}`,
           name: o.name, customer_shopify_id: custId,
@@ -13849,9 +13849,8 @@ app.post('/webhooks/shopify', (req, res) => {
           note: o.note || null,
           customer_email: o.email || o.customer?.email || null,
           customer_phone: o.phone || o.customer?.phone || null,
-        });
-        if (o.line_items?.length) {
-          upsertOrderLineItemsCache(shopifyId, o.line_items.map(li => ({
+        };
+        const lineRows = (o.line_items || []).map(li => ({
             line_id: String(li.id),
             variant_shopify_id: li.variant_id ? String(li.variant_id) : null,
             product_shopify_id: li.product_id ? String(li.product_id) : null,
@@ -13870,7 +13869,13 @@ app.post('/webhooks/shopify', (req, res) => {
               ? (li.discount_allocations || []).reduce((s, a) => s + (parseFloat(a?.amount ?? a?.amount_set?.shop_money?.amount ?? 0) || 0), 0)
               : parseFloat(li.total_discount) || 0,
             taxable: li.taxable ? 1 : 0, vendor: li.vendor || null,
-          })));
+          }));
+        // STALE-GUARD (2026-12-04): Shopify retries a failed delivery for up to 48 h, so after an outage
+        // an OLDER payload can arrive after a newer one has been cached. The row and its lines are written
+        // only if the payload's updated_at is not older than the cached row (db.mjs upsertOrderCache).
+        // DEPENDS: db.mjs upsertOrderAndLineItemsCache (one transaction; lines skipped when the row is).
+        if (!upsertOrderAndLineItemsCache(orderRow, lineRows)) {
+          console.log(`[webhook] ${topic} ${shopifyId}: stale payload (updated_at ${o.updated_at}) older than cached row, ignored`);
         }
       } else if (topic === 'products/update' || topic === 'products/create') {
         const p = payload;
@@ -13913,6 +13918,8 @@ async function syncRecentFromShopify() {
     upsertNode: (o) => {
       const shopifyId = shopifyNumericId(o.id);
       const custId = o.customer?.id ? shopifyNumericId(o.customer.id) : null;
+      // STALE-GUARD (2026-12-04): a node older than the cached row (e.g. a page fetched before a webhook
+      // wrote a newer version) is skipped inside upsertOrderCache; the poller writes no line items.
       upsertOrderCache({
         shopify_id: shopifyId, gid: o.id, name: o.name,
         customer_shopify_id: custId,
