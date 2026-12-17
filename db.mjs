@@ -1781,39 +1781,80 @@ export function getCustomersCountInCache() {
 // out of the customer unpaid-balance total until the next full sync overwrote it.
 // DEPENDS: readers that lowercase for display (order badge class in server.mjs) normalize on read
 // and are unaffected. Do not remove without giving the readers case-insensitive comparisons.
+//
+// PARTIAL-UPSERT (2026-12-17, fixes the orders_cache discount drift on #40382/#40747/#40873/#40818):
+// this used to be INSERT OR REPLACE, which rewrites EVERY column. The 3-minute poller
+// (syncRecentFromShopify) only knows ORDER_SYNC_FIELDS, so each time it saw an order it reset the
+// columns it does not fetch (total_discounts, total_shipping, total_refunded, addresses, phone,
+// fulfillments/refunds/metafields JSON) to 0/null - wiping what the backfill had stored.
+// Now: a key the caller leaves out (undefined) keeps the cached value; a key the caller supplies,
+// including 0 or null, is written (R5: supplied zeros are kept, never treated as "missing").
+// INSERT of a brand-new row still fills absent columns with the same defaults as before.
+// CHANGE-GUARD: callers are Shopify-backed sync paths (poller, orders/* webhook, backfill scripts);
+// to CLEAR a column, pass null explicitly - omitting it no longer clears it.
+// WHAT: upserts one order row; absent keys keep their cached value, supplied keys overwrite.
+// INVARIANT(S): synced_at is always refreshed; shopify_id is the conflict key and never updated.
+// DEPENDS: server.mjs syncRecentFromShopify + lib/orders-recent-sync.mjs ORDER_SYNC_FIELDS decide
+// which columns the poller refreshes; scripts/backfill-*.mjs supply the full row.
+const upper = (v) => (v ? String(v).toUpperCase() : null);
+const jsonOrNull = (v) => (v ? JSON.stringify(v) : null);
+const ORDER_CACHE_COLUMNS = Object.freeze({
+  shopify_id: (v) => v,
+  gid: (v) => v,
+  name: (v) => v || null,
+  customer_shopify_id: (v) => v || null,
+  created_at: (v) => v || null,
+  updated_at: (v) => v || null,
+  processed_at: (v) => v || null,
+  cancelled_at: (v) => v || null,
+  closed_at: (v) => v || null,
+  financial_status: upper,
+  fulfillment_status: upper,
+  display_financial_status: (v) => v || null,
+  display_fulfillment_status: (v) => v || null,
+  total_price: (v) => v || 0,
+  subtotal_price: (v) => v || 0,
+  total_tax: (v) => v || 0,
+  total_shipping: (v) => v || 0,
+  total_discounts: (v) => v || 0,
+  total_refunded: (v) => v || 0,
+  currency: (v) => v || 'USD',
+  tags: (v) => (Array.isArray(v) ? v.join(',') : (v || '')),
+  source_name: (v) => v || null,
+  channel_name: (v) => v || null,
+  note: (v) => v || null,
+  shipping_address_json: jsonOrNull,
+  billing_address_json: jsonOrNull,
+  customer_email: (v) => v || null,
+  customer_phone: (v) => v || null,
+  fulfillments_json: jsonOrNull,
+  refunds_json: jsonOrNull,
+  metafields_json: jsonOrNull,
+  // CURRENT-TOTALS (2026-06-29): post-edit truth from the order query (poller/webhook). null when the
+  // caller didn't supply them (older sync paths / backfill) — listOrdersFromCache then falls back to frozen.
+  current_total: (v) => (v != null ? v : null),
+  current_subtotal: (v) => (v != null ? v : null),
+});
+const ORDER_CACHE_COLUMN_NAMES = Object.keys(ORDER_CACHE_COLUMNS);
+const _orderUpsertStmts = new Map();
+
 export function upsertOrderCache(o) {
-  db.prepare(`
-    INSERT OR REPLACE INTO orders_cache
-    (shopify_id, gid, name, customer_shopify_id, created_at, updated_at, processed_at,
-     cancelled_at, closed_at, financial_status, fulfillment_status, display_financial_status,
-     display_fulfillment_status, total_price, subtotal_price, total_tax, total_shipping,
-     total_discounts, total_refunded, currency, tags, source_name, channel_name, note,
-     shipping_address_json, billing_address_json, customer_email, customer_phone,
-     fulfillments_json, refunds_json, metafields_json, current_total, current_subtotal, synced_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-  `).run(
-    o.shopify_id, o.gid, o.name || null, o.customer_shopify_id || null,
-    o.created_at || null, o.updated_at || null, o.processed_at || null,
-    o.cancelled_at || null, o.closed_at || null,
-    o.financial_status ? String(o.financial_status).toUpperCase() : null,
-    o.fulfillment_status ? String(o.fulfillment_status).toUpperCase() : null,
-    o.display_financial_status || null, o.display_fulfillment_status || null,
-    o.total_price || 0, o.subtotal_price || 0, o.total_tax || 0, o.total_shipping || 0,
-    o.total_discounts || 0, o.total_refunded || 0, o.currency || 'USD',
-    Array.isArray(o.tags) ? o.tags.join(',') : (o.tags || ''),
-    o.source_name || null, o.channel_name || null, o.note || null,
-    o.shipping_address_json ? JSON.stringify(o.shipping_address_json) : null,
-    o.billing_address_json ? JSON.stringify(o.billing_address_json) : null,
-    o.customer_email || null, o.customer_phone || null,
-    o.fulfillments_json ? JSON.stringify(o.fulfillments_json) : null,
-    o.refunds_json ? JSON.stringify(o.refunds_json) : null,
-    o.metafields_json ? JSON.stringify(o.metafields_json) : null,
-    // CURRENT-TOTALS (2026-06-29): post-edit truth from the order query (poller/webhook). null when the
-    // caller didn't supply them (older sync paths / backfill) — listOrdersFromCache then falls back to frozen.
-    o.current_total != null ? o.current_total : null,
-    o.current_subtotal != null ? o.current_subtotal : null,
-    Date.now()
-  );
+  // Column names come only from the constant above (never from input), so the SQL text is fixed per
+  // set of supplied keys; prepared statements are cached by that set.
+  const updateCols = ORDER_CACHE_COLUMN_NAMES.filter((c) => c !== 'shopify_id' && o[c] !== undefined);
+  const key = updateCols.join(',');
+  let stmt = _orderUpsertStmts.get(key);
+  if (!stmt) {
+    const allCols = [...ORDER_CACHE_COLUMN_NAMES, 'synced_at'];
+    const sets = [...updateCols, 'synced_at'].map((c) => `${c} = excluded.${c}`).join(', ');
+    stmt = db.prepare(`
+      INSERT INTO orders_cache (${allCols.join(', ')})
+      VALUES (${allCols.map(() => '?').join(',')})
+      ON CONFLICT(shopify_id) DO UPDATE SET ${sets}
+    `);
+    _orderUpsertStmts.set(key, stmt);
+  }
+  stmt.run(...ORDER_CACHE_COLUMN_NAMES.map((c) => ORDER_CACHE_COLUMNS[c](o[c])), Date.now());
 }
 
 // WHAT: write-through of ONE field pair — financial_status + display_financial_status — onto an order whose status we
