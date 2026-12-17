@@ -264,5 +264,82 @@ await test('write-through self-heals: the webhook/poller upsert (Shopify truth) 
   assertEqual(listStatus('7803'), 'PARTIALLY_PAID');
 });
 
+// ── PARTIAL-UPSERT (2026-12-17): orders_cache discount drift on #40382/#40747/#40873/#40818 ──────────
+// The poller only knows ORDER_SYNC_FIELDS; the old INSERT OR REPLACE reset every other column to 0/null
+// each time an order changed. Absent keys must now keep the cached value; supplied keys (zero included) win.
+
+function fullRow(id, extra = {}) {
+  return {
+    shopify_id: id, gid: `gid://shopify/Order/${id}`, name: `#${id}`, customer_shopify_id: '9100',
+    created_at: 1_700_000_000_000, total_price: 100, subtotal_price: 90, total_tax: 0,
+    total_shipping: 12.5, total_discounts: 35.99, total_refunded: 4, channel_name: 'Online Store',
+    shipping_address_json: { city: 'Austin' }, customer_phone: '555-0100',
+    fulfillments_json: [{ id: 1 }], closed_at: 1_700_000_500_000, financial_status: 'PAID', ...extra,
+  };
+}
+// What syncRecentFromShopify passes when Shopify did not return discount/shipping.
+function pollerRow(id, extra = {}) {
+  return {
+    shopify_id: id, gid: `gid://shopify/Order/${id}`, name: `#${id}`, customer_shopify_id: '9100',
+    created_at: 1_700_000_000_000, updated_at: 1_700_000_900_000, processed_at: null, cancelled_at: null,
+    financial_status: 'PAID', fulfillment_status: 'FULFILLED', display_financial_status: 'PAID',
+    display_fulfillment_status: 'FULFILLED', total_price: 100, subtotal_price: 90, current_total: 100,
+    current_subtotal: 90, total_tax: 0, total_discounts: undefined, total_shipping: undefined,
+    currency: 'USD', tags: ['b2b'], source_name: 'web', note: null, customer_email: null, ...extra,
+  };
+}
+const row = (id) => db.prepare('SELECT * FROM orders_cache WHERE shopify_id = ?').get(id);
+
+await test('partial upsert: a poller update keeps the backfilled discount, shipping and other unfetched columns', async () => {
+  upsertOrderCache(fullRow('7901'));
+  upsertOrderCache(pollerRow('7901'));
+  const r = row('7901');
+  assertEqual(r.total_discounts, 35.99, 'the drift: discount was reset to 0 by the poller');
+  assertEqual(r.total_shipping, 12.5);
+  assertEqual(r.total_refunded, 4);
+  assertEqual(r.channel_name, 'Online Store');
+  assertEqual(r.customer_phone, '555-0100');
+  assertEqual(r.shipping_address_json, JSON.stringify({ city: 'Austin' }));
+  assertEqual(r.fulfillments_json, JSON.stringify([{ id: 1 }]));
+  assertEqual(r.closed_at, 1_700_000_500_000, 'closed_at was not supplied, so it stays');
+  assertEqual(r.fulfillment_status, 'FULFILLED', 'supplied columns still update');
+  assertEqual(r.updated_at, 1_700_000_900_000);
+});
+
+await test('partial upsert: a supplied zero discount overwrites (R5 — zero is a value, not "missing")', async () => {
+  upsertOrderCache(fullRow('7902'));
+  upsertOrderCache(pollerRow('7902', { total_discounts: 0, total_shipping: 0 }));
+  assertEqual(row('7902').total_discounts, 0);
+  assertEqual(row('7902').total_shipping, 0);
+});
+
+await test('partial upsert: a supplied discount replaces a stale cached 0', async () => {
+  upsertOrderCache(fullRow('7903', { total_discounts: 0 }));
+  upsertOrderCache(pollerRow('7903', { total_discounts: 44.79 }));
+  assertEqual(row('7903').total_discounts, 44.79);
+});
+
+await test('partial upsert: an explicit null clears a column (e.g. a re-opened order)', async () => {
+  upsertOrderCache(fullRow('7904'));
+  upsertOrderCache(pollerRow('7904', { closed_at: null, note: null }));
+  assertEqual(row('7904').closed_at, null);
+});
+
+await test('partial upsert: a new row still gets the old defaults for absent columns', async () => {
+  upsertOrderCache({ shopify_id: '7905', gid: 'gid://shopify/Order/7905', name: '#7905', created_at: 1 });
+  const r = row('7905');
+  assertEqual(r.total_discounts, 0);
+  assertEqual(r.currency, 'USD');
+  assertEqual(r.tags, '');
+  assertEqual(r.current_total, null);
+});
+
+await test('partial upsert: synced_at is refreshed on every write', async () => {
+  upsertOrderCache(fullRow('7906'));
+  db.prepare('UPDATE orders_cache SET synced_at = 1 WHERE shopify_id = ?').run('7906');
+  upsertOrderCache(pollerRow('7906'));
+  assert(row('7906').synced_at > 1, 'synced_at must move forward');
+});
+
 console.log(`\n  ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);

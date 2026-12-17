@@ -1,6 +1,8 @@
 // Standalone unit test (no server): incremental orders poller + REST status normalizer.
 // The poller lives behind `if (!MOCK)` in server.mjs, so the HTTP suite can never reach it.
-import { syncRecentOrders, normalizeRestFulfillmentStatus, SYNC_OVERLAP_MS } from '../lib/orders-recent-sync.mjs';
+import { syncRecentOrders, normalizeRestFulfillmentStatus, SYNC_OVERLAP_MS, ORDER_SYNC_FIELDS } from '../lib/orders-recent-sync.mjs';
+import { readFileSync } from 'node:fs';
+import { buildClientSchema, parse, validate } from 'graphql';
 
 let passed = 0, failed = 0;
 async function test(name, fn) {
@@ -88,6 +90,21 @@ await test('REST fulfillment status maps onto the GraphQL enum', () => {
   eq(normalizeRestFulfillmentStatus('fulfilled'), 'FULFILLED');
   eq(normalizeRestFulfillmentStatus('partial'), 'PARTIALLY_FULFILLED');
   eq(normalizeRestFulfillmentStatus('restocked'), 'RESTOCKED');
+});
+
+// DISCOUNT-DRIFT (2026-12-17): the poller's field list is spliced in with ${...}, so
+// test/shopify-schema.test.mjs reports it as "dynamic" and never validates it. Validate it here.
+await test('ORDER_SYNC_FIELDS is valid against the pinned Shopify Admin schema', () => {
+  const schemaFile = JSON.parse(readFileSync(new URL('./fixtures/shopify-admin-schema.json', import.meta.url), 'utf8'));
+  const schema = buildClientSchema(schemaFile.data);
+  const errs = validate(schema, parse(`query{ orders(first:1){ edges{ node{ ${ORDER_SYNC_FIELDS} } } } }`)); // BOUNDED: schema validation only, never sent to Shopify
+  eq(errs.map(e => e.message), []);
+});
+
+await test('poller fetches the discount and shipping totals (else the cache keeps stale values)', () => {
+  for (const f of ['totalDiscountsSet', 'totalShippingPriceSet']) {
+    if (!ORDER_SYNC_FIELDS.includes(f)) throw new Error(`ORDER_SYNC_FIELDS lacks ${f}`);
+  }
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

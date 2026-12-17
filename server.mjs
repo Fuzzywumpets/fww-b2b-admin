@@ -13931,6 +13931,14 @@ async function syncRecentFromShopify() {
         current_total: o.currentTotalPriceSet?.shopMoney?.amount != null ? parseFloat(o.currentTotalPriceSet.shopMoney.amount) : null,
         current_subtotal: o.currentSubtotalPriceSet?.shopMoney?.amount != null ? parseFloat(o.currentSubtotalPriceSet.shopMoney.amount) : null,
         total_tax: parseFloat(o.totalTaxSet?.shopMoney?.amount) || 0,
+        // DISCOUNT-DRIFT (2026-12-17): these two were never fetched, and the old whole-row REPLACE wrote 0
+        // over the backfill's values every time an order changed (#40382 cached 0 vs Shopify 35.99).
+        // totalDiscountsSet is the ORIGINAL discount, pairing with the frozen total_price above (same
+        // field the backfill scripts store). Only map a field Shopify actually returned: an absent one
+        // is left undefined so upsertOrderCache keeps the cached value instead of writing 0.
+        // SYNC: orders-recent-sync - ORDER_SYNC_FIELDS in lib/orders-recent-sync.mjs fetches these.
+        total_discounts: o.totalDiscountsSet?.shopMoney?.amount != null ? (parseFloat(o.totalDiscountsSet.shopMoney.amount) || 0) : undefined,
+        total_shipping: o.totalShippingPriceSet?.shopMoney?.amount != null ? (parseFloat(o.totalShippingPriceSet.shopMoney.amount) || 0) : undefined,
         currency: 'USD',
         tags: o.tags || [], source_name: o.sourceName || null, note: o.note || null,
         customer_email: o.customer?.email || null,
