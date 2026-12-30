@@ -227,7 +227,7 @@ function transformOrder(node) {
     note: node.note || null,
     shipping_address_json: node.shippingAddress ? JSON.stringify(node.shippingAddress) : null,
     billing_address_json: node.billingAddress ? JSON.stringify(node.billingAddress) : null,
-    customer_email: node.customer?.email || node.email || null,
+    customer_email: node.email || node.customer?.email || null,
     customer_phone: node.customer?.phone || null,
     fulfillments_json: node.fulfillments ? JSON.stringify(node.fulfillments) : null,
     refunds_json: null,
@@ -277,7 +277,7 @@ async function backfillOrders() {
         `query($q:String!,$first:Int!,$after:String){
           orders(first:$first,after:$after,query:$q,sortKey:UPDATED_AT,reverse:true){
             edges{node{
-              id name createdAt updatedAt processedAt cancelledAt closedAt
+              id name email createdAt updatedAt processedAt cancelledAt closedAt
               displayFinancialStatus displayFulfillmentStatus
               sourceName note tags
               totalPriceSet{presentmentMoney{amount currencyCode}}

@@ -56,6 +56,30 @@ globalThis.fetch = async (url, init = {}) => {
   const { query, variables = {} } = JSON.parse(init.body || '{}');
   const problems = validate(schema, parse(query)).map(e => e.message);
   if (problems.length) { log({ op: 'invalid', problems }); return json({ errors: [{ message: `schema: ${problems[0]}` }] }); }
+  // DEPENDS: exercise the real order mapper. Only return the guest address when selected.
+  if (/orders\(first:.*sortKey:UPDATED_AT/.test(query)) {
+    const updatedAt = new Date().toISOString();
+    const node = {id:'gid://shopify/Order/41501',name:'#41501',customer:null,tags:['b2b-portal'],
+      updatedAt, createdAt:updatedAt, displayFinancialStatus:'PAID', displayFulfillmentStatus:'FULFILLED'};
+    if (/\bemail\b/.test(query.split('customer{')[0])) node.email='guest+pay@example.test';
+    return json({data:{orders:{edges:[{node}],pageInfo:{hasNextPage:false,endCursor:'guest'}}}});
+  }
+  if (/customers\(/.test(query)) return json({data:{customers:{edges:[],pageInfo:{hasNextPage:false}}}});
+  // DEPENDS: orders-bulk-markpaid.test.mjs exercises the empty-cache GET /orders fallback.
+  if (/orders\(first:\$first,query:\$q,after:\$after/.test(query)) {
+    const row = (id, tags, customer = null) => ({ node: {
+      id: 'gid://shopify/Order/' + id, name: '#' + id, email: 'scope@example.test', tags, customer,
+      processedAt: '2026-12-30T10:00:00Z', displayFinancialStatus: 'PAID', displayFulfillmentStatus: 'UNFULFILLED',
+      totalPriceSet: { presentmentMoney: { amount: '10', currencyCode: 'USD' } },
+    } });
+    const more = !variables.after;
+    const edges = more ? [row(41005, ['b2b-portal-test'])] : [
+      row(41001, ['b2b-portal']), row(41007, []),
+      row(41008, [], { id: 'gid://shopify/Customer/9001', displayName: 'Test Buyer', tags: ['b2b'] }),
+      row(41009, [], { id: 'gid://shopify/Customer/9002', displayName: 'Test Retail', tags: [] }),
+    ];
+    return json({ data: { orders: { edges, pageInfo: { hasNextPage: more, endCursor: more ? 'second' : 'last' } } } });
+  }
   const gid = variables?.input?.id || variables?.id || '';
   const num = gid.split('/').pop();
   if (!/orderMarkAsPaid/.test(query) && /totalOutstandingSet/.test(query) && /^\s*query/.test(query)) {

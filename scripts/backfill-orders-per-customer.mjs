@@ -55,7 +55,7 @@ async function fetchOrdersForCustomer(customerGid) {
       customer(id:$cid){
         orders(first:$first,after:$after,sortKey:CREATED_AT,reverse:true){
           edges{cursor node{
-            id name createdAt updatedAt processedAt cancelledAt closedAt
+            id name email createdAt updatedAt processedAt cancelledAt closedAt
             displayFinancialStatus displayFulfillmentStatus
             totalPriceSet{shopMoney{amount}}
             subtotalPriceSet{shopMoney{amount}}
@@ -127,7 +127,7 @@ async function fetchOrdersForCustomer(customerGid) {
         note: o.note || null,
         shipping_address_json: o.shippingAddress ? JSON.stringify(o.shippingAddress) : null,
         billing_address_json: o.billingAddress ? JSON.stringify(o.billingAddress) : null,
-        customer_email: o.customer?.email || null,
+        customer_email: o.email || o.customer?.email || null,
         customer_phone: o.customer?.phone || null,
         fulfillments_json: null,
         refunds_json: null,

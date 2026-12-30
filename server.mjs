@@ -8,6 +8,8 @@
  * Phase 6: Product CSV + image ZIP exports.
  */
 import express from 'express';
+import { cardReturns } from './db.mjs';
+import { cardOperator, returnPanel, installReturns } from './lib/return-routes.mjs';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -35,7 +37,7 @@ import {
   getSyncState, setSyncState, getAllInvoicesForList, getPartialInvoicesAll,
   listCustomersFromCache,
   getCustomerCacheStats,
-  listOrdersFromCache, getOrdersCacheStats, getCustomerOrdersFromCache,
+  listOrdersFromCache, hasB2BOrderTag, getOrdersCacheStats, getCustomerOrdersFromCache,
   deleteOrderFromCache, getOrderShopifyIdsBatch,
   getReportsDataFromCache,
   getTopCustomersAllTime,
@@ -1914,9 +1916,9 @@ function renderComingSoon(session, label, activePath) {
 // WHAT: single choke-point for all live Shopify GraphQL via the shopify-bridge worker with Bearer SHOPIFY_BRIDGE_BEARER.
 // CHANGE-GUARD: worker URL is SHOPIFY_BRIDGE_URL (prod default in lib/test-env.mjs) — if the bridge host or bearer env name changes, EVERY order/customer/product/catalog read+mutation breaks at once; re-test one read and one mutation.
 // INVARIANT(S): throws on !res.ok and on json.errors[] (transport/top-level), but does NOT inspect per-mutation userErrors — callers running mutations must check userErrors themselves; bearer is empty-string default so a missing env yields 401s from the bridge, not a local throw.
-async function shopifyFetch(query, variables = {}, { timeoutMs = 15000 } = {}) {
+async function shopifyFetch(query, variables = {}, { timeoutMs = 15000, redirect = 'follow' } = {}) {
   const res = await fetch(SHOPIFY_BRIDGE_URL, {
-    method: 'POST',
+    method: 'POST', redirect,
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${SHOPIFY_BEARER}` },
     body: JSON.stringify({ query, variables }),
     signal: AbortSignal.timeout(timeoutMs),
@@ -2116,12 +2118,12 @@ const FINANCIAL_STATUS_FILTER = {
   voided:   ['VOIDED'],
 };
 
-// WHAT: orders-list data source — prefers the local orders_cache (B2B-only, joined on customers_cache.is_b2b) and falls back to live Shopify; also handles the MOCK fixture path.
+// WHAT: orders-list data source — prefers the local orders_cache (B2B customer or explicit order evidence) and falls back to live Shopify; also handles the MOCK fixture path.
 // CHANGE-GUARD: the cache branch returns hasNextPage:false with at most ORDERS_LIST_LIMIT rows and no real pagination, while the live branch pages 50 at a time via after-cursor — these two paths have DIFFERENT pagination semantics, so UI 'Next 50' only works on the live path. The cache branch instead sets truncated:true when the cap is hit, which renderOrdersList turns into a banner + honest footer. Re-test list parity cache-vs-live after filter changes.
 // INVARIANT(S): cache is authoritative only when getOrdersCacheStats().total>0; live query string is assembled from qParts and user q is passed THROUGH to Shopify's query DSL (Shopify-side escaping, not SQL) — keep filters server-derived where possible; financial_status filter expands via FINANCIAL_STATUS_FILTER.
 async function getOrdersData(filters) {
-  // Phase 24D: try cache first (B2B-only by definition — joined to customers_cache where is_b2b=1)
-  if (!MOCK) {
+  // A Shopify cursor must stay on Shopify even if a webhook has populated the cache.
+  if (!MOCK && !filters.after) {
     try {
       const stats = getOrdersCacheStats();
       if (stats && stats.total > 0) {
@@ -2141,6 +2143,7 @@ async function getOrdersData(filters) {
       const ov = mockOrderOverrides.get(shopifyNumericId(o.id)) || {};
       return { ...o, ...ov };
     });
+    if (filters.customer) orders = orders.filter(o => o.customer?.id === 'gid://shopify/Customer/' + filters.customer);
     if (filters.source === 'b2b-portal') orders = orders.filter(o => (o.tags||[]).includes('b2b-portal'));
     if (filters.source === 'sparklayer')  orders = orders.filter(o => (o.tags||[]).some(t => t.toLowerCase().startsWith('sparklayer')));
     if (filters.source === 'pos')         orders = orders.filter(o => (o.sourceName||'') === 'pos');
@@ -2169,7 +2172,8 @@ async function getOrdersData(filters) {
   }
 
   try {
-    const qParts = [];  // Phase 9: no default filter — show all orders
+    const qParts = [];  // Query text is a search filter. Enforce the B2B boundary on the result below.
+    if (filters.customer) qParts.push('customer_id:' + filters.customer);
     if (filters.source === 'b2b-portal') qParts.push('tag:b2b-portal');
     if (filters.source === 'sparklayer')  qParts.push('tag:sparklayer*');
     if (filters.source === 'pos')         qParts.push('source_name:pos');
@@ -2190,8 +2194,8 @@ async function getOrdersData(filters) {
       query($q:String!,$first:Int!,$after:String){
         orders(first:$first,query:$q,after:$after,sortKey:PROCESSED_AT,reverse:true){
           edges{cursor node{
-            id name processedAt
-            customer{id displayName email}
+            id name processedAt email
+            customer{id displayName email tags}
             displayFinancialStatus displayFulfillmentStatus
             totalPriceSet{presentmentMoney{amount currencyCode}}
             currentSubtotalPriceSet{presentmentMoney{amount currencyCode}}
@@ -2203,13 +2207,17 @@ async function getOrdersData(filters) {
           pageInfo{hasNextPage endCursor}
         }
       }`, { q: qParts.join(' '), first: 50, after: filters.after || null });
-    const edges = result.data?.orders?.edges || [];
-    return {
-      orders: edges.map(e => e.node),
-      hasNextPage: result.data?.orders?.pageInfo?.hasNextPage || false,
-      endCursor:   result.data?.orders?.pageInfo?.endCursor   || null,
-      total:       edges.length,
-    };
+    const { edges, pageInfo } = result.data.orders;
+    if (!Array.isArray(edges) || typeof pageInfo?.hasNextPage !== 'boolean' ||
+        (pageInfo.hasNextPage && (!pageInfo.endCursor || pageInfo.endCursor === filters.after))) {
+      throw new Error('Incomplete Shopify order page');
+    }
+    // SYNC: listOrdersFromCache in db.mjs. Even an unrestricted search result may only show B2B rows.
+    // Keep the original cursor for retail-only pages so staff can continue to later matches.
+    const orders = edges.map(e => e.node).filter(o =>
+      (!filters.customer || o.customer?.id === 'gid://shopify/Customer/' + filters.customer) &&
+      (o.customer?.tags.includes('b2b') || hasB2BOrderTag(o.tags) || getHelcimInvoiceMap(o.id)));
+    return { orders, hasNextPage: pageInfo.hasNextPage, endCursor: pageInfo.endCursor, total: orders.length };
   } catch (err) {
     console.error('getOrdersData error:', err.message);
     return { orders: [], error: err.message, hasNextPage: false, endCursor: null, total: 0 };
@@ -2245,7 +2253,7 @@ function renderOrdersList(session, data, filters) {
     return `<tr>
       <td class="col-check"><label class="check-hit"><input type="checkbox" name="ids" value="${h(numId)}" aria-label="Select order ${h(o.name)}"></label></td>
       <td><!-- DEPENDS: docs/gauntlet/b2badmin-test.app-scope.json reaches seeded orders by a[data-order-name="…"] (ids change per reset). --><a href="/orders/${h(numId)}" class="order-link" data-order-name="${h(o.name)}">${h(o.name)}</a></td>
-      <td>${o.customer ? `<a href="/customers/${shopifyNumericId(o.customer.id)}">${h(o.customer.displayName)}</a><br><small>${h(o.customer.email)}</small>` : '—'}</td>
+      <td>${o.customer ? `<a href="/customers/${shopifyNumericId(o.customer.id)}">${h(o.customer.displayName || 'Customer')}</a><br><small>${h(o.customer.email || o.email)}</small>` : h(o.email || '—')}</td>
       <td class="text-muted">${fmtDate(o.processedAt)}</td>
       <td class="text-muted small-text">${h(lineItemSummary)}</td>
       <td class="text-right mono">${fmtMoney(listRowTotalAmount(o), o.totalPriceSet?.presentmentMoney?.currencyCode)}</td>
@@ -2256,12 +2264,13 @@ function renderOrdersList(session, data, filters) {
   }).join('');
 
   const emptyRow = orders.length === 0
-    ? `<tr><td colspan="10" class="empty-state">No orders found${filters.q || filters.source || filters.status || filters.date ? ' — try clearing filters' : ''}</td></tr>`
+    ? `<tr><td colspan="10" class="empty-state">${hasNextPage ? 'No B2B orders on this page' : 'No orders found'}${filters.q || filters.source || filters.status || filters.date ? ' — try clearing filters' : ''}</td></tr>`
     : '';
 
   const currentParams = new URLSearchParams();
   if (filters.q)      currentParams.set('q', filters.q);
   if (filters.source) currentParams.set('source', filters.source);
+  if (filters.customer) currentParams.set('customer', filters.customer);
   if (filters.status) currentParams.set('status', filters.status);
   if (filters.date)   currentParams.set('date', filters.date);
 
@@ -2280,7 +2289,7 @@ function renderOrdersList(session, data, filters) {
       ? `<div class="alert alert-error">That bulk action was not recognised, so nothing was changed.</div>`
     : filters.success === 'marked_paid' ? `<div class="alert alert-success">Order(s) marked as paid.</div>` : '';
 
-  // Source filter removed — all orders shown are B2B (filtered via customers_cache.is_b2b)
+  // Source filter removed — all orders shown are B2B.
   const sourceChips = '';
 
   return layout({ title: 'Orders', session, activePath: '/orders', content: `
@@ -2296,6 +2305,7 @@ function renderOrdersList(session, data, filters) {
     ${truncationBanner}
     <div class="filter-chips">${sourceChips}</div>
     <form class="filter-bar" method="GET" action="/orders">
+      ${filters.customer ? '<input type="hidden" name="customer" value="'+h(filters.customer)+'"><span>Customer '+h(filters.customer)+'</span>' : ''}
       ${filters.source ? `<input type="hidden" name="source" value="${h(filters.source)}">` : ''}
       <input type="search" name="q" value="${h(filters.q||'')}" placeholder="Order #, customer, SKU…" class="filter-input search-input" aria-label="Search orders">
       <select name="status" class="filter-select" onchange="this.form.submit()" aria-label="Filter orders by status">
@@ -2333,7 +2343,7 @@ function renderOrdersList(session, data, filters) {
     </form>
     <div class="pagination">
       <span class="text-muted">${h(listCountLabel({ count: orders.length, noun: 'order', truncated }))}</span>
-      ${hasNextPage ? `<a href="/orders?${nextParams}" class="btn btn-ghost">Next 50 →</a>` : ''}
+      ${hasNextPage ? `<a href="/orders?${nextParams}" class="btn btn-ghost">Next page →</a>` : ''}
     </div>
     <script>
     (function(){
@@ -2620,6 +2630,7 @@ function renderOrderDetail(session, order, flash, flashMsg, { resumeEdit = false
   // DEPENDS: POST /orders/:id/send-credit-card-invoice persists this row before emailing so a
   // failed Re:amaze delivery can expose the existing invoice for recovery without creating another.
   const helcimInvoice = getHelcimInvoiceMap(shopifyOrderGid(numId));
+  const cardReceipt = cardReturns.get(order.id);
   const isPaid   = order.displayFinancialStatus === 'PAID';
   // Second build (Build C): outstanding balance for the Record-payment button + modal prefill.
   // Prefer the authoritative totalOutstandingSet from Shopify; fall back to a status-derived
@@ -2632,7 +2643,7 @@ function renderOrderDetail(session, order, flash, flashMsg, { resumeEdit = false
     // when Shopify's authoritative totalOutstandingSet is absent (e.g. MOCK fixtures).
     return Math.max(0, deriveCurrentOrderTotals(order).total || 0);
   })();
-  const canRecordPayment = !isPaid && outstanding > 0;
+  const canRecordPayment = !cardReceipt && !isPaid && outstanding > 0;
   // Xero map (read from SQLite)
   const xeroMap  = getXeroMap(numId);
   // Partial invoices (read from SQLite)
@@ -3394,7 +3405,7 @@ function renderOrderDetail(session, order, flash, flashMsg, { resumeEdit = false
         </p>
       </div>
       <div class="detail-header-actions">
-        ${!isPaid ? `<form method="POST" action="/orders/${h(numId)}/mark-paid" style="display:inline">
+        ${!cardReceipt && !isPaid ? `<form method="POST" action="/orders/${h(numId)}/mark-paid" style="display:inline">
           <button class="btn btn-success" onclick="return confirm('Mark ${h(order.name)} as paid?')">Mark Paid</button>
         </form>` : ''}
         ${canRecordPayment ? `<button type="button" class="btn btn-success" onclick="toggleRecordPaymentModal(true)" title="Record a manual payment (check, ACH, cash, etc.)">Record payment</button>` : ''}
@@ -3405,7 +3416,7 @@ function renderOrderDetail(session, order, flash, flashMsg, { resumeEdit = false
         <button class="btn btn-secondary" onclick="toggleFulfillModal(true)">Fulfill items</button>
         <button class="btn btn-ghost" onclick="toggleDiscountModal(true)">Apply discount</button>
         <button class="btn btn-secondary" onclick="toggleInvoiceModal(true)">Generate Invoice</button>
-        <button type="button" class="btn btn-secondary" onclick="toggleCcInvoiceModal(true)">Send Credit Card Invoice</button>
+        ${cardReceipt ? '' : '<button type="button" class="btn btn-secondary" onclick="toggleCcInvoiceModal(true)">Send Credit Card Invoice</button>'}
         <form method="POST" action="/orders/${h(numId)}/xero/sync" style="display:inline">
           <button class="btn btn-ghost" title="Create or refresh Xero invoice for this order">${xeroMap?.status === 'synced' ? '✓ Xero synced' : 'Sync to Xero'}</button>
         </form>
@@ -3414,7 +3425,8 @@ function renderOrderDetail(session, order, flash, flashMsg, { resumeEdit = false
       </div>
     </div>
     ${timeline}
-    ${helcimPaymentStatusHtml(helcimInvoice, numId)}
+    ${cardReceipt ? '' : helcimPaymentStatusHtml(helcimInvoice, numId)}
+    ${returnPanel(numId, helcimInvoice, cardReceipt, canReturnCard(session.email), isPaid && !order.cancelledAt, h)}
     ${helcimClaimStatusHtml(getHelcimInvoiceClaim(shopifyOrderGid(numId)), helcimInvoice, numId)}
     <div class="detail-grid">
       <div class="detail-main">
@@ -4440,8 +4452,10 @@ function renderOrderDetail(session, order, flash, flashMsg, { resumeEdit = false
               </div>
               <div style="margin-bottom:12px">
                 <label style="display:flex;align-items:center;gap:6px;font-size:13px">
-                  <input type="checkbox" name="refund" value="1" ${isPaid ? 'checked' : ''}>
-                  Refund payment (if paid)
+                  ${helcimInvoice ? (cardReceipt?.phase === 'complete'
+                    ? 'The card payment was already returned. Cancel without a second refund.'
+                    : 'The Helcim invoice must be resolved first. A cancellation cannot return a card payment.') :
+                    `<input type="checkbox" name="refund" value="1" ${isPaid ? 'checked' : ''}> Refund payment (if paid)`}
                 </label>
               </div>
               <div style="margin-bottom:16px">
@@ -5392,7 +5406,7 @@ function renderCustomerDetail(session, customer, recentOrders, notes, _dropshipC
         <div class="card">
           <div class="card-header">
             <h2>Recent Orders</h2>
-            <a href="/orders?q=${h(customer.email)}" class="widget-link">All orders →</a>
+            <a href="/orders?customer=${h(numId)}" class="widget-link">All orders →</a>
           </div>
           ${recentOrdersHtml}
         </div>
@@ -6561,7 +6575,10 @@ app.get('/', requireAuth, async (req, res) => {
 app.get('/orders', requireAuth, async (req, res) => {
   // DEPENDS: renderOrdersList reads `error`+`msg` to render the partial mark-paid failure banner
   // (POST /orders/bulk redirects with ?error=mark_paid_partial&msg=...). All values default to ''.
-  const filters = { q: req.query.q || '', source: req.query.source || '', status: req.query.status || '', date: req.query.date || '', after: req.query.after || '', success: req.query.success || '', error: req.query.error || '', msg: req.query.msg || '' };
+  // DEPENDS: dashboard, customer list and customer detail link by numeric customer ID.
+  const customer = req.query.customer ?? '';
+  if (typeof customer !== 'string' || (customer && !/^[1-9]\d{0,19}$/.test(customer))) return res.sendStatus(400);
+  const filters = { customer, q: req.query.q || '', source: req.query.source || '', status: req.query.status || '', date: req.query.date || '', after: req.query.after || '', success: req.query.success || '', error: req.query.error || '', msg: req.query.msg || '' };
   const data = await getOrdersData(filters);
   res.send(renderOrdersList(req.adminSession, data, filters));
 });
@@ -6615,6 +6632,11 @@ function notePaidManually(numId, email) {
 // WHAT: Bulk order action from the list — currently only 'mark-paid'; iterates selected ids and calls orderMarkAsPaid per order (or mocks the status).
 // CHANGE-GUARD: must precede /orders/:id. Per-order orderMarkAsPaid userErrors ARE read (via lib/order-money.mjs bulkMarkOrdersPaid) — an order Shopify refused is never audit-logged as paid, and a partial failure redirects to ?error=mark_paid_partial naming the failed ids. The two early returns (no ids -> ?error=mark_paid_none, action !== 'mark-paid' -> ?error=bulk_unknown_action) are what keep the success banner honest: if you add an action, extend the `action` guard, never let an unrecognised action reach the success redirect. After a mark-paid the new status is written through to orders_cache (setOrderFinancialStatusInCache) because the list is served from that cache and the webhook lags 2-3 s. Each order it paid also gets a "Marked paid manually" line in the Admin-only note (notePaidManually), never an order it failed.
 // INVARIANT(S): ids may arrive as a single value or array — normalized via Array.isArray(ids) ? ids : [ids]. Unlike the single mark-paid route, this bulk path does NOT trigger Xero payment recording — a known asymmetry, which is exactly why an unread userError here would have no second system to catch it.
+// DEPENDS: a confirmed or uncertain return permanently holds payment collection
+// on that order, including stale tabs and the bulk action.
+const hasCardReturn = id => !!cardReturns.get(shopifyOrderGid(String(id)));
+const holdCollection = (req,res,next) => hasCardReturn(req.params.id)
+  ? res.status(409).send('A card return exists. Check the order before collecting another payment.') : next();
 app.post('/orders/bulk', requireAuth, async (req, res) => {
   const { action, ids } = req.body;
   const idList = Array.isArray(ids) ? ids : (ids ? [ids] : []);
@@ -6623,6 +6645,7 @@ app.post('/orders/bulk', requireAuth, async (req, res) => {
   // now say so and change nothing. renderOrdersList renders the three codes below; keep them in step.
   if (!idList.length) return res.redirect('/orders?error=mark_paid_none');
   if (action !== 'mark-paid') return res.redirect('/orders?error=bulk_unknown_action');
+  if (idList.some(hasCardReturn)) return res.status(409).send('Deselect orders with a card return before marking paid. No orders were changed.');
 
   let paid = [], failed = [], statuses = {}, paidOrders = {}, clearedBalances = {};
   if (MOCK) {
@@ -6754,7 +6777,7 @@ app.get('/orders/:id', requireAuth, async (req, res) => {
 // WHAT: Mark a single order paid in Shopify (orderMarkAsPaid), audit it, then fire-and-forget record the payment in Xero (creating the invoice first if unsynced), skipping insiders.
 // CHANGE-GUARD: Xero side is non-blocking and queues via addXeroPending('record_payment',...) on failure — re-test that a Xero outage still returns success=marked_paid to the user AND lands in the retry queue. Payment amount is order total presentmentMoney; deposited to accountMap.chase_checking.
 // INVARIANT(S): Shopify userErrors abort with ?error before any Xero work; isInsider(customerId) must short-circuit Xero (insiders never post to accounting); this single-order path DOES record Xero payment whereas /orders/bulk mark-paid does NOT.
-app.post('/orders/:id/mark-paid', requireAuth, async (req, res) => {
+app.post('/orders/:id/mark-paid', requireAuth, holdCollection, async (req, res) => {
   const numId = req.params.id;
   let paidOrder = null, clearedBalance = null;
   if (MOCK) {
@@ -6934,7 +6957,7 @@ app.post('/orders/:id/shipping-address', requireAuth, async (req, res) => {
 // CHANGE-GUARD: the durable creation claim (db.mjs helcim_invoice_claims, from main) MUST precede the non-idempotent Invoice API POST, and helcim_invoice_map MUST be written before email. Ambiguous remote outcomes retain the claim; delivery retries reuse the mapped invoice. JSON callers receive a non-2xx on every failure; form callers receive a truthful warning flash.
 // INVARIANT(S): no card data touches this app; paid/zero-balance orders and orders without customer email are rejected; audit rows never contain the invoice token or online-view URL. The order's billing name/address/email is sent to Helcim (lib/helcim-billing.mjs; omitted when incomplete, dropped by helcim.mjs if Helcim refuses it) and is never logged or audited — only the boolean `billingIncluded` is.
 // DEPENDS: Portal /__internal__/visible-note accepts the optional `subject` and the structured `creditCardInvoice` { orderName, amount, currency, payUrl, staffNote } passed here (Portal gmail-invoice.mjs validateCreditCardInvoiceInput is the receiving contract; payUrl must be on the allow-listed fuzzywumpets.myhelcim.com host); lib/helcim-note.mjs is the shared text contract (subject keeps #NNNNN token; body is plain text, note lines prefixed "> "). Deploy order: Portal first — an older Portal ignores creditCardInvoice and falls back to the Re:amaze email.
-app.post('/orders/:id/send-credit-card-invoice', requireAuth, async (req, res) => {
+app.post('/orders/:id/send-credit-card-invoice', requireAuth, holdCollection, async (req, res) => {
   const numId = req.params.id;
   const order = await getOrderDetail(numId);
   if (!order) return res.status(404).json({ error: 'Order not found' });
@@ -7059,6 +7082,31 @@ app.post('/orders/:id/send-credit-card-invoice', requireAuth, async (req, res) =
 
 // MOCK-only world for the sync: which order ids the test hook below has "paid" in Helcim. Resets on restart; unused when MOCK is off.
 const mockHelcimPaid = new Set();
+const canReturnCard = email => cardOperator(email, MOCK, TEST_ENV, isAllowedAdminEmail);
+// DEPENDS: MOCK provides every adapter. Neither processor is reachable in an HTTP or headed fixture.
+installReturns({
+  app, requireAuth, enabled:canReturnCard, current:getSession, mock:MOCK,
+  store:cardReturns, ledger:getHelcimInvoiceMap, getPortalDb, shopifyFetch, layout, h, audit:auditLog,
+  mockProviders: MOCK ? {
+    terminal: () => '123',
+    purchase: (_gid, row) => String(row.invoice_id),
+    inspectShop: async input => {
+      const order = getMockOrder(shopifyNumericId(input.orderGid));
+      if (!order || order.cancelledAt || order.displayFinancialStatus !== 'PAID') throw new Error('Mock payment missing');
+      return { ...input, orderName:order.name, parentId:'gid://shopify/OrderTransaction/12' };
+    },
+    inspectCard: async input => ({ ...input, cardBatchId:'123',
+      action:process.env.B2B_MOCK_CLOSED_BATCH === '1' ? 'refund' : 'reverse' }),
+    executeCard: async plan => ({ ...plan, transactionId:'9'+plan.transactionId }),
+    syncShop: async input => {
+      if (!input.beforeWrite()) throw new Error('Mock duplicate');
+      const id = shopifyNumericId(input.orderGid);
+      mockOrderOverrides.set(id,{...mockOrderOverrides.get(id),displayFinancialStatus:'REFUNDED'});
+      return {refundId:'gid://shopify/Refund/'+id,financialStatus:'REFUNDED'};
+    },
+    verifyShop: async () => { throw new Error('Mock record missing'); },
+  } : null,
+});
 
 // WHAT: MOCK stand-in for the Shopify `outstanding` read — what the fixture order still owes.
 // CHANGE-GUARD: must fall back to the CURRENT total (post-edit), exactly like renderOrderDetail's `outstanding` and the send-credit-card-invoice route that
@@ -9245,6 +9293,16 @@ app.post('/orders/:id/cancel', requireAuth, async (req, res) => {
   const reason  = String(req.body.reason || 'OTHER');
   const restock = req.body.restock === '1';
   const refund  = req.body.refund === '1';
+  // DEPENDS: Shopify only recorded the manual sale. Cancel must never stand in for returning card funds.
+  if (!/^[1-9]\d*$/.test(numId)) return res.sendStatus(400);
+  const cancelGid = shopifyOrderGid(numId);
+  const invoice = getHelcimInvoiceMap(cancelGid);
+  const receipt = cardReturns.get(cancelGid);
+  // A DUE snapshot can predate a Portal payment. Even an unpaid link can be used
+  // during cancellation. Do not orphan a payable invoice or an unresolved creation.
+  if (getHelcimInvoiceClaim(cancelGid) || ((invoice || receipt) && (refund || receipt?.phase !== 'complete'))) {
+    return res.status(409).send('Resolve the Helcim invoice first. Check for payment and return any paid balance before canceling. An outstanding or uncertain link requires manual review.');
+  }
   const notify  = req.body.notify === '1';
 
   if (MOCK) {
@@ -9301,7 +9359,7 @@ app.post('/orders/:id/cancel', requireAuth, async (req, res) => {
 //   balance paid (no amount input). Gates a comp/zero-outstanding order (fresh-refetched ⇒
 //   ?error=payment_failed). No Xero recording in v1 (flagged follow-up). Mirrors the existing
 //   /mark-paid mutation, plus a captured method/note for the audit trail.
-app.post('/orders/:id/record-payment', requireAuth, async (req, res) => {
+app.post('/orders/:id/record-payment', requireAuth, holdCollection, async (req, res) => {
   const numId   = req.params.id;
   const session = req.adminSession;
   const orderId = `gid://shopify/Order/${numId}`;
@@ -13899,14 +13957,17 @@ app.post('/webhooks/shopify', (req, res) => {
 // WHAT: incremental order poller — pulls orders updated since last_synced_at (minus 60s overlap) into orders_cache; the backstop for missed webhooks.
 // CHANGE-GUARD: it queries shopMoney (not presentmentMoney) and assumes currency 'USD'; the webhook path and backfill scripts use different money fields — keep the three in sync or cached totals diverge.
 // INVARIANT(S): runs only when dashboardActive() and at most every FRESH_TARGET_MS (~3min) guarded by the _syncing flag; the 60s lookback overlap is required so updates landing between polls aren't lost; never runs in MOCK or without SHOPIFY_BEARER.
-// WHAT: incremental order backstop poller — pulls orders updated since last_synced_at (minus a 60s overlap, or 6min on cold start) into orders_cache; covers webhooks that were missed.
-// CHANGE-GUARD: it reads totalPriceSet/subtotalPriceSet/totalTaxSet.shopMoney and HARDCODES currency:'USD' — the webhook path and any backfill must use the same money fields or cached totals diverge; query is sortKey:UPDATED_AT reverse with first:50 (no pagination loop, so a burst of >50 updates between polls can drop the oldest — the 60s overlap only helps at the boundary).
-// INVARIANT(S): no-ops in MOCK or without SHOPIFY_BEARER; the 60s lookback overlap is REQUIRED so updates landing between polls aren't lost; success and error both call setSyncState so last_synced_at always advances (an error still moves the cursor, meaning a failed page is not retried — intentional best-effort).
-async function syncRecentFromShopify() {
+// DEPENDS: Sync now and the scheduler must share the same in-flight read and cursor.
+let pendingOrders;
+function syncRecentFromShopify() {
   if (MOCK || !SHOPIFY_BEARER) return;
+  pendingOrders ??= refreshOrderPages().finally(() => { pendingOrders = undefined; });
+  return pendingOrders;
+}
+async function refreshOrderPages() {
   // Paging/cursor logic lives in lib/orders-recent-sync.mjs (unit-tested); this only maps a node to a row.
   // DEPENDS: the fields below must stay in step with ORDER_SYNC_FIELDS in that module.
-  await syncRecentOrders({
+  const result = await syncRecentOrders({
     shopifyFetch,
     getState: () => getSyncState('orders_recent'),
     setState: (st) => setSyncState('orders_recent', st),
@@ -13933,10 +13994,11 @@ async function syncRecentFromShopify() {
         total_tax: parseFloat(o.totalTaxSet?.shopMoney?.amount) || 0,
         currency: 'USD',
         tags: o.tags || [], source_name: o.sourceName || null, note: o.note || null,
-        customer_email: o.customer?.email || null,
+        customer_email: o.email || o.customer?.email || null,
       });
     },
   });
+  if (result.truncated) throw new Error('Order refresh incomplete. More pages remain. Run Sync now to continue.');
 }
 
 // WHAT: dependencies shared by the customers/* webhook refresh and the incremental customer sync.
@@ -14000,7 +14062,7 @@ async function reconcileOrderDeletions() {
 // refreshes within ~60s when someone returns after an idle period.
 // WHAT: activity-gated background scheduler — every 60s, if the dashboard is active and >=FRESH_TARGET_MS (~3min) since the last run, invokes syncRecentFromShopify then reconcileOrderDeletions; plus a daily GC of expired impersonation nonces.
 // CHANGE-GUARD: the _syncing flag + _lastSyncAt guard prevent overlapping/over-frequent Shopify calls — don't remove them or an idle-return storm could hammer the API; dashboardActive() is the gate that makes it zero-cost when nobody is looking. reconcileOrderDeletions runs in the SAME gated tick (not its own interval) so it shares that throttling rather than adding a second independent source of Shopify calls.
-// INVARIANT(S): never runs in MOCK (the whole block is !MOCK-gated); a thrown sync error is swallowed (catch{}) and _syncing is always reset in finally so a crash can't wedge the poller permanently; the nonce GC interval is 24h.
+// INVARIANT(S): never runs in MOCK (the whole block is !MOCK-gated); a thrown sync error is logged and _syncing is always reset in finally so a crash can't wedge the poller permanently; the nonce GC interval is 24h.
 if (!MOCK) {
   const FRESH_TARGET_MS = 3 * 60 * 1000;
   let _syncing = false, _lastSyncAt = 0;
@@ -14014,7 +14076,7 @@ if (!MOCK) {
       try { await syncRecentCustomersFromShopify(); } catch (err) { console.error('[poll] customer sync failed:', err.message); }
       await reconcileOrderDeletions(); _lastSyncAt = Date.now();
     }
-    catch {} finally { _syncing = false; }
+    catch (err) { console.error('[poll] orders refresh failed:', err.message); } finally { _syncing = false; }
   }, 60 * 1000);
   // Daily GC for expired impersonation nonces
   setInterval(() => gcImpersonationNonces(), 24 * 60 * 60 * 1000);

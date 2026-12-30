@@ -81,7 +81,7 @@ child = spawn(process.execPath, ['--import', FAKE, 'server.mjs'], {
     ...process.env,
     PORT: String(port), B2B_ADMIN_MOCK: '', B2B_ADMIN_DATA_DIR: dataDir,       // real code path, throwaway sqlite
     B2B_ADMIN_ALLOW_TEST_SESSION: '1', B2B_ADMIN_ALLOWED_EMAILS: EMAIL,
-    SHOPIFY_BRIDGE_BEARER: '',                                                  // pollers stay off; the fake never forwards anything
+    SHOPIFY_BRIDGE_BEARER: 'fixture-only', // enable Sync now through the fail-closed fake
     FAKE_MARKPAID_LOG: logFile, FAKE_MARKPAID_ORDERS: JSON.stringify(SHOPIFY),
   },
 });
@@ -228,6 +228,101 @@ await test('FAIL-OPEN: an order that is in Shopify but not in orders_cache still
   assert.match(internalNote(40005)?.body || '', /Marked paid manually by/, 'the note does not depend on the cache row existing');
 });
 
+
+// Exercise the actual orders list, outside MOCK, after payment checks (these fixtures never
+// make a payment). Reproduce a missing profile, a demoted customer and a guest order.
+const seed = (id, customer, tags, email = 'scope@example.test') => db.upsertOrderCache({
+  shopify_id: String(id), gid: 'gid://shopify/Order/' + id, name: '#' + id,
+  customer_shopify_id: customer, created_at: now - id, financial_status: 'PAID',
+  customer_email: email, tags,
+});
+db.upsertCustomerCache({ shopify_id: '9002', gid: 'gid://shopify/Customer/9002', tags: [], display_name: 'Test Demoted' });
+seed(41001, '9003', ['b2b-portal']);
+seed(41002, '9002', 'other, B2B-PORTAL , manual');
+seed(41003, null, ['b2b-manual-order']);
+seed(41004, '9002', ['not-b2b-portal', 'b2b-manual-order-old']);
+seed(41005, '9003', ['b2b-portal-test']);
+seed(41006, null, []);
+
+await test('orders: exact portal tag survives a missing customer cache row', () => {
+  const [row] = db.listOrdersFromCache({ q: '#41001' });
+  assert.equal(row?.customer?.email, 'scope@example.test');
+  assert.equal(row.customer.id, 'gid://shopify/Customer/9003');
+});
+await test('orders: a demoted profile does not hide a portal order or admit its retail siblings', () => {
+  assert.deepEqual(db.listOrdersFromCache({ q: 'Test Demoted' }).map(o => o.name), ['#41002']);
+  assert.equal(db.listOrdersFromCache({ q: '41002', status: 'open' }).length, 0);
+});
+await test('orders: guest retains order email without a customer link', () => {
+  const [row] = db.listOrdersFromCache({ q: '41003' });
+  assert.equal(row?.email, 'scope@example.test');
+  assert.equal(row.customer, null);
+});
+await test('orders: untagged B2B customer orders remain visible, retail and tag near misses stay hidden', () => {
+  assert.equal(db.listOrdersFromCache({ q: '40001' })[0]?.name, '#40001');
+  for (const q of ['41004', '41005', '41006']) assert.equal(db.listOrdersFromCache({ q }).length, 0);
+});
+await test('orders: one email search finds only exact B2B rows beyond the list cap', async () => {
+  const { ORDERS_LIST_LIMIT } = await import('../lib/list-truncation.mjs');
+  for (let i = 0; i < ORDERS_LIST_LIMIT; i++) seed(10000 + i, '9001', [], 'different@example.test');
+  const { ctx, page } = await openOrders();
+  try {
+    const names = () => page.locator('tbody .order-link').allTextContents();
+    assert.equal((await names()).length, ORDERS_LIST_LIMIT);
+    assert.ok(!(await names()).includes('#41001'));
+    const field = page.getByRole('searchbox', { name: 'Search orders' });
+    await field.click();
+    await field.pressSequentially('SCOPE@example.test');
+    assert.equal(await field.inputValue(), 'SCOPE@example.test');
+    await Promise.all([page.waitForURL(/q=SCOPE/), page.getByRole('button', { name: 'Filter', exact: true }).click()]);
+    assert.deepEqual(await names(), ['#41001', '#41002', '#41003']);
+    const cells = page.locator('tbody tr td:nth-child(3)');
+    for (const cell of await cells.all()) assert.match(await cell.innerText(), /scope@example\.test/);
+    assert.equal(await cells.last().locator('a').count(), 0);
+  } finally { await ctx.close(); }
+});
+
+await test('orders: only the exact ledger GID admits a tagless order', () => {
+  seed(41007, '9003', [], 'invoice@example.test');
+  seed(410070, '9003', [], 'invoice@example.test');
+  db.upsertHelcimInvoiceMap('gid://shopify/Order/41007', {
+    invoiceId: '99', invoiceNumber: 'INV-99', token: 'fake', url: 'https://example.test', amount: 10, currency: 'USD',
+  });
+  assert.deepEqual(db.listOrdersFromCache({ q: 'invoice@example.test' }).map(o => o.name), ['#41007']);
+});
+await test('orders: a customer link filters before the cap and remains scoped after a search',async()=>{
+  const { ctx,page }=await openOrders();
+  try {
+    await page.goto(base+'/orders?customer=9002');
+    const names=()=>page.locator('tbody .order-link').allTextContents();
+    assert.deepEqual(await names(),['#41002']);
+    await page.getByRole('searchbox',{name:'Search orders'}).fill('scope@example.test');
+    await Promise.all([page.waitForURL(/q=scope/),page.getByRole('button',{name:'Filter',exact:true}).click()]);
+    assert.deepEqual(await names(),['#41002']);
+    assert.equal((await page.goto(base+'/orders?customer=9002x')).status(),400);
+  } finally { await ctx.close(); }
+});
+await test('orders: Sync now preserves the checkout email of a guest',async()=>{
+  const res=await fetch(base+'/api/admin/sync-now',{method:'POST',headers:{Cookie:'b2b_admin_sid='+sid}});
+  assert.equal(res.status,200,await res.text());
+  assert.deepEqual(db.listOrdersFromCache({q:'guest+pay@example.test'}).map(o=>o.name),['#41501']);
+});
+await test('orders: empty cache preserves the Shopify cursor and hides retail across live search pages', async () => {
+  // Only this suite's scratch database. Keep this last since it changes the data source.
+  db.default.exec('DELETE FROM orders_cache');
+  const { ctx, page } = await openOrders();
+  try {
+    const names = () => page.locator('tbody .order-link').allTextContents();
+    assert.deepEqual(await names(), []);
+    const next = page.locator('.pagination a');
+    assert.equal(await next.count(), 1);
+    seed(41099, null, []); // unrelated retail webhook arrives between the two clicks
+    await Promise.all([page.waitForURL(/after=second/), next.click()]);
+    assert.deepEqual(await names(), ['#41001', '#41007', '#41008']);
+    assert.equal(await next.count(), 0);
+    assert.match(await page.locator('tbody tr').first().innerText(), /scope@example.test/);
+  } finally { await ctx.close(); }
+});
 await browser.close();
 stop();
 console.log(`\n  ${passed} passed, ${failed} failed`);

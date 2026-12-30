@@ -40,7 +40,7 @@ await test('pages past 50 — none of a 120-order burst is dropped (the original
   const h = harness({ last_synced_at: base - 3600_000 });
   const r = await syncRecentOrders({ shopifyFetch: fakeShopify(orders), ...h, getState: h.getState, setState: h.setState, upsertNode: h.upsertNode, now: () => base + 999_000 });
   eq(h.stored.length, 120); eq(r.truncated, false);
-  eq(h.writes.at(-1).lastSyncedAt, base + 999_000, 'complete run advances to start time');
+  eq(h.writes.at(-1).lastSyncedAt, base + 119_000, 'cursor stops at newest processed update even when polling much later');
 });
 
 await test('page cap hit — cursor resumes from newest stored row, NOT now, and next run finishes the rest', async () => {
@@ -82,6 +82,27 @@ await test('malformed response (no orders) throws instead of silently advancing'
   eq(threw, true); eq(h.state.last_synced_at, 1000);
 });
 
+await test('missing page metadata, empty continuation, repeated cursor, invalid timestamp never advance', async () => {
+  const node=mk(42,'2026-12-01T00:00:00Z');
+  for(const orders of [{edges:[]},{pageInfo:{hasNextPage:false}},
+    {edges:[],pageInfo:{hasNextPage:true,endCursor:'p'}},
+    {edges:[{node}],pageInfo:{hasNextPage:true,endCursor:'p'}},
+    {edges:[{node:{...node,updatedAt:null}}],pageInfo:{hasNextPage:false}}]){
+    const h=harness({last_synced_at:1234});
+    let failed=false;
+    try { await syncRecentOrders({...h,pageLimit:3,shopifyFetch:async()=>({data:{orders}})}); }
+    catch { failed=true; }
+    eq(failed,true);eq(h.state.last_synced_at,1234);
+  }
+});
+await test('empty or overlapping pages never move a prior checkpoint',async()=>{
+  const base=Date.parse('2026-10-02T10:00:00Z');
+  for(const orders of [[],[mk(1,new Date(base-500).toISOString())]]){
+    const h=harness({last_synced_at:base});
+    await syncRecentOrders({...h,shopifyFetch:fakeShopify(orders),now:()=>base+50000});
+    eq(h.state.last_synced_at,base);
+  }
+});
 await test('REST fulfillment status maps onto the GraphQL enum', () => {
   eq(normalizeRestFulfillmentStatus(null), 'UNFULFILLED');
   eq(normalizeRestFulfillmentStatus(undefined), 'UNFULFILLED');

@@ -30,6 +30,9 @@ if (MOCK) {
 
 db.pragma('journal_mode = WAL');
 db.pragma('foreign_keys = ON');
+// DEPENDS: lib/return-store.mjs uses this connection for atomic refund claims + the cache write.
+import { createReturnStore } from './lib/return-store.mjs';
+
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS admin_sessions (
@@ -1667,21 +1670,36 @@ export function listCustomersFromCache(filters = {}) {
   })), truncated);
 }
 
-// WHAT: B2B-only order list (joins customers_cache where is_b2b=1) with q/status/date filters, feeding the /orders page and CSV.
+// DEPENDS: Portal and Admin order creation add b2b-portal / b2b-manual-order, and the legacy
+// backfill searches tag:b2b. A tag applies only to that order, never to another order by the buyer.
+// Use this same exact-token check in SQLite (before LIMIT) and on the live Shopify fallback.
+const b2bOrderTags = new Set(['b2b-portal', 'b2b-manual-order', 'b2b']);
+export function hasB2BOrderTag(tags) {
+  return tags.some(tag => b2bOrderTags.has(tag.trim().toLowerCase()));
+}
+db.function('has_b2b_order_tag', { deterministic: true }, tags =>
+  tags && hasB2BOrderTag(tags.split(',')) ? 1 : 0);
+
+// WHAT: B2B-only order list with q/status/date filters for GET /orders.
 // CHANGE-GUARD: there is still no offset/cursor on the cache path — the page size is ORDERS_LIST_LIMIT
 // (overridable via filters.limit) and the query fetches limit+1 so overflow is DETECTED: the returned
 // array carries a non-enumerable `truncated` flag that server.mjs turns into a "showing the first N"
 // footer + warning banner. Dropped rows are now visible to the user, not silent; re-test filter SQL
 // after any status-enum change.
-// INVARIANT(S): the is_b2b=1 join is the B2B scoping guarantee — never widen it without an explicit segment flag; status buckets must mirror FINANCIAL_STATUS_FILTER in server.mjs; q is parameterized (no injection) but the LIKE has no escaping of %/_ .
+// SYNC: getOrdersData in server.mjs checks the same three B2B signals. Customer sync can lag an
+// order or demote its buyer. Only the exact order GID links to the Admin Helcim invoice ledger.
 export function listOrdersFromCache(filters = {}) {
-  // Phase 24D: B2B-only — joins customers_cache where is_b2b=1
-  const where = ['c.is_b2b = 1'];
+  const where = [`(c.is_b2b = 1 OR has_b2b_order_tag(o.tags)
+                  OR o.gid IN (SELECT order_id FROM helcim_invoice_map))`];
   const params = [];
+  if (filters.customer) {
+    where.push('o.customer_shopify_id = ?');
+    params.push(filters.customer);
+  }
   if (filters.q) {
-    where.push("(o.name LIKE ? OR LOWER(c.display_name) LIKE ? OR LOWER(c.email) LIKE ? OR LOWER(COALESCE(c.company,'')) LIKE ?)");
+    where.push("(o.name LIKE ? OR LOWER(c.display_name) LIKE ? OR LOWER(c.email) LIKE ? OR LOWER(o.customer_email) LIKE ? OR LOWER(COALESCE(c.company,'')) LIKE ?)");
     const q = '%' + filters.q.toLowerCase() + '%';
-    params.push('%' + filters.q + '%', q, q, q);
+    params.push('%' + filters.q + '%', q, q, q, q);
   }
   if (filters.status === 'open') {
     where.push("(o.financial_status IN ('PENDING','AUTHORIZED','PARTIALLY_PAID','UNPAID') OR o.financial_status IS NULL)");
@@ -1706,7 +1724,7 @@ export function listOrdersFromCache(filters = {}) {
   // fetch limit+1: the extra row is never returned, it only proves more rows exist
   const sql = `SELECT o.*, c.display_name AS customer_display_name, c.email AS customer_email_cached, c.company AS customer_company
                FROM orders_cache o
-               JOIN customers_cache c ON o.customer_shopify_id = c.shopify_id
+               LEFT JOIN customers_cache c ON o.customer_shopify_id = c.shopify_id
                WHERE ${where.join(' AND ')}
                ORDER BY o.created_at DESC LIMIT ${limit + 1}`;
   const all = db.prepare(sql).all(...params);
@@ -1717,12 +1735,13 @@ export function listOrdersFromCache(filters = {}) {
     name: r.name,
     processedAt: new Date(r.processed_at || r.created_at).toISOString(),
     createdAt: new Date(r.created_at).toISOString(),
+    email: r.customer_email,
     customer: r.customer_shopify_id ? {
       id: 'gid://shopify/Customer/' + r.customer_shopify_id,
       displayName: (r.customer_company && r.customer_company.trim()) ? r.customer_company.trim() : r.customer_display_name,
       personalName: r.customer_display_name,
       company: r.customer_company,
-      email: r.customer_email_cached,
+      email: r.customer_email_cached || r.customer_email,
     } : null,
     displayFinancialStatus: r.financial_status || r.display_financial_status,
     displayFulfillmentStatus: r.fulfillment_status || r.display_fulfillment_status,
@@ -2116,3 +2135,5 @@ export function listImpersonationsForCustomer(customerId, limit = 10) {
     createdAt:    r.created_at,
   }));
 }
+
+export const cardReturns = createReturnStore(db);
