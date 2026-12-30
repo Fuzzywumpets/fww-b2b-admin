@@ -48,7 +48,7 @@ import {
   getOrderInternalNote, setOrderInternalNote, appendOrderInternalNote,
   getHelcimInvoiceMap, claimHelcimInvoiceCreation, releaseHelcimInvoiceClaim,
   getHelcimInvoiceClaim, releaseCheckedHelcimInvoiceClaim,
-  upsertHelcimInvoiceMap, setHelcimInvoiceDelivery,
+  finishClaimedInvoice, setHelcimInvoiceDelivery,
   claimHelcimPaymentSync, setHelcimPaymentState, listHelcimInvoicesForPaymentSync,
 } from './db.mjs';
 import {
@@ -86,7 +86,7 @@ import { resolveOrderCompany, buildOrderAddresses } from './lib/order-company.mj
 import { keepEditModeRedirects, keepEditClientPattern, EDIT_ANCHOR } from './lib/edit-mode-resume.mjs';
 import { assertNoUserErrors } from './lib/shopify-user-errors.mjs';
 import { currentShippingAmount, findShippingInvoice, parseShippingAmount, stageShippingReplacement } from './lib/order-shipping.mjs';
-import { createCreditCardInvoice, getInvoice as getHelcimInvoice } from './helcim.mjs';
+import { createCreditCardInvoice, HelcimApiError, getInvoice as getHelcimInvoice } from './helcim.mjs';
 import { resolveServiceConfig, assertTestEnvIsolated } from './lib/test-env.mjs';
 // DEPENDS: lib/helcim-invoice-payload.mjs planHelcimInvoice picks the Helcim invoice body for POST /orders/:id/send-credit-card-invoice
 //   (balance-due line by default; main's itemized body only with HELCIM_ITEMIZED_INVOICES=1 and an exactly reconciled order).
@@ -6648,6 +6648,20 @@ const collectionBlocked = id => {
   const gid = shopifyOrderGid(String(id));
   return !!cardReturns.get(gid) || hasCancellation(gid);
 };
+// DEPENDS: lib/order-money.mjs uses variables.id for the balance and input.id
+// for the write. Record payment uses id for both. Bind each dispatch to its
+// own order and recheck after every wait, including earlier bulk selections.
+function guardedCollectionFetch(session) {
+  return (query, variables) => {
+    const gid = variables.input?.id ?? variables.id;
+    if (!/^gid:\/\/shopify\/Order\/[1-9]\d*$/.test(gid) ||
+        getSession(session.sid)?.email !== session.email ||
+        cardReturns.get(gid) || hasCancellation(gid)) {
+      throw new Error('Payment held. Reload the order and check its status.');
+    }
+    return shopifyFetch(query, variables, { redirect: 'error' });
+  };
+}
 const holdCollection = (req,res,next) => collectionBlocked(req.params.id)
   ? res.status(409).send('A return or cancellation exists. Check the order before collecting another payment.') : next();
 app.post('/orders/bulk', requireAuth, async (req, res) => {
@@ -6675,7 +6689,7 @@ app.post('/orders/bulk', requireAuth, async (req, res) => {
     }
   } else {
     ({ paid, failed, statuses, orders: paidOrders, cleared: clearedBalances } = await bulkMarkOrdersPaid({
-      shopifyFetch, ids: idList, toGid: shopifyOrderGid,
+      shopifyFetch: guardedCollectionFetch(req.adminSession), ids: idList, toGid: shopifyOrderGid,
       log: (...args) => console.error(...args),
     }));
   }
@@ -6799,7 +6813,7 @@ app.post('/orders/:id/mark-paid', requireAuth, holdCollection, async (req, res) 
   } else {
     try {
       clearedBalance = await readOutstandingBeforePayment(shopifyFetch, shopifyOrderGid(numId));   // the balance Mark Paid clears (notice amount); fail-open
-      const r = await shopifyFetch(ORDER_MARK_AS_PAID_MUTATION, { input: { id: shopifyOrderGid(numId) } });
+      const r = await guardedCollectionFetch(req.adminSession)(ORDER_MARK_AS_PAID_MUTATION, { input: { id: shopifyOrderGid(numId) } });
       const ue = r.data?.orderMarkAsPaid?.userErrors || [];
       if (ue.length) return res.redirect(`/orders/${numId}?error=${encodeURIComponent(ue[0].message)}`);
       paidOrder = r.data?.orderMarkAsPaid?.order || null;
@@ -7020,7 +7034,8 @@ app.post('/orders/:id/send-credit-card-invoice', requireAuth, holdCollection, as
     return fail(409, `The existing Helcim invoice is for ${fmtMoney(invoice.amount)} ${invoice.currency}, but the current balance is ${fmtMoney(outstanding)} ${currency}. Resolve the existing invoice in Helcim before sending another.`);
   }
 
-  let creationClaimAcquired = false;
+  let claimedAt = null;
+  let dispatched = false;
   let remoteInvoiceCreated = false;
   // Customer name/address/email for the Helcim invoice (null => none sent, the invoice is exactly as before). Customer PII:
   // it goes to Helcim only and is never logged or written to an audit row.
@@ -7034,7 +7049,19 @@ app.post('/orders/:id/send-credit-card-invoice', requireAuth, holdCollection, as
       if (!claim.acquired) {
         return fail(409, `Helcim invoice creation for ${invoiceNumber} is already in progress or has an uncertain outcome. Reconcile that invoice number in Helcim before retrying.`);
       }
-      creationClaimAcquired = true;
+      claimedAt = claim.claim.created_at;
+      // DEPENDS: the checked unlock cannot run until five minutes. Leave at
+      // least half that interval for the request even after a long slot wait.
+      const beforeDispatch = () => {
+        const age = Date.now() - claimedAt;
+        if (age < 0 || age >= HELCIM_CLAIM_UNLOCK_MIN_AGE_MS / 2 ||
+            getSession(req.adminSession.sid)?.email !== req.adminSession.email ||
+            getHelcimInvoiceClaim(orderGid)?.created_at !== claimedAt ||
+            getHelcimInvoiceMap(orderGid) || collectionBlocked(numId)) {
+          throw new Error('Stale invoice request');
+        }
+        dispatched = true;
+      };
       const created = MOCK
         ? {
             invoiceId: String(numId), invoiceNumber: `MOCK-${numId}`,
@@ -7045,13 +7072,13 @@ app.post('/orders/:id/send-credit-card-invoice', requireAuth, holdCollection, as
             currency, billingAddress, companyName: order.customer?.company,
             // helcim.mjs takes the itemized shape when `payload` is present, else the balance-due shape.
             ...(plan.mode === 'itemized' ? { payload: plan.payload, amountCents } : { orderName: order.name, amount: outstanding }),
-          });
+          }, {beforeDispatch});
       remoteInvoiceCreated = true;
       billingIncluded = created.billingIncluded === true;
       // SYNC: db.mjs upsertHelcimInvoiceMap atomically consumes helcim_invoice_claims and writes the
       // retry ledger before this route attempts delivery.
-      invoice = upsertHelcimInvoiceMap(orderGid, created);
-      creationClaimAcquired = false;
+      invoice = finishClaimedInvoice(orderGid, claimedAt, created);
+      claimedAt = null;
     }
 
     // DEPENDS: lib/helcim-note.mjs buildCreditCardInvoicePayload — subject keeps the #NNNNN token so
@@ -7097,9 +7124,12 @@ app.post('/orders/:id/send-credit-card-invoice', requireAuth, holdCollection, as
     }
     return res.redirect(`/orders/${numId}?success=credit_card_invoice_sent`);
   } catch (error) {
-    if (creationClaimAcquired && !remoteInvoiceCreated && !error.outcomeUnknown) releaseHelcimInvoiceClaim(orderGid);
-    console.error('Helcim credit card invoice failed:', error.message);
-    const message = error.outcomeUnknown
+    // Default unknown after dispatch, even on an unexpected parsing exception.
+    const rejected = error instanceof HelcimApiError && error.status != null && error.outcomeUnknown === false;
+    const uncertain = claimedAt !== null && (remoteInvoiceCreated || (dispatched && !rejected));
+    if (claimedAt !== null && !uncertain) releaseCheckedHelcimInvoiceClaim(orderGid, claimedAt);
+    console.error('Helcim credit card invoice failed:', error.name, error.status ?? 'unknown');
+    const message = uncertain || error.outcomeUnknown
       ? `Helcim invoice creation for ${invoiceNumber} has an uncertain outcome. Do not retry until that invoice number is reconciled in Helcim.`
       : (error.message || 'Helcim invoice request failed.');
     return fail(502, message);
@@ -9459,7 +9489,7 @@ app.post('/orders/:id/record-payment', requireAuth, holdCollection, async (req, 
     // Full-payment only: orderCreateManualPayment is Shopify-Plus-gated and this store is on
     // "Advanced"; orderMarkAsPaid works on all plans and marks the full outstanding paid. The
     // method + note are recorded in the audit/order-history (not on the Shopify transaction).
-    const r = await shopifyFetch(`mutation mp($id:ID!){
+    const r = await guardedCollectionFetch(session)(`mutation mp($id:ID!){
       orderMarkAsPaid(input:{id:$id}){
         order{ id displayFinancialStatus totalReceivedSet{presentmentMoney{amount}} }
         userErrors{ field message }

@@ -718,6 +718,16 @@ export function releaseHelcimInvoiceClaim(orderId) {
   return db.prepare('DELETE FROM helcim_invoice_claims WHERE order_id = ?').run(String(orderId)).changes === 1;
 }
 
+// DEPENDS: the same generation shown on the checked-unlock form protects
+// delayed replies. Never consume or overwrite another worker's newer claim.
+export const finishClaimedInvoice = db.transaction((orderId, createdAt, invoice) => {
+  if (getHelcimInvoiceClaim(orderId)?.created_at !== createdAt ||
+      hasCancellation(orderId) || getHelcimInvoiceMap(orderId)) {
+    throw new Error('Invoice ownership changed while waiting for Helcim.');
+  }
+  return upsertHelcimInvoiceMap(orderId, invoice);
+}).immediate;
+
 // WHAT: persists a newly created Helcim invoice before attempting customer-email delivery, allowing a failed delivery to be retried without creating another invoice.
 // CHANGE-GUARD: order_id is the conflict key; updates preserve created_at and replace only the current Helcim invoice metadata.
 //   Replacing the invoice also CLEARS the paid_* sync state: a paid/synced verdict belongs to one invoice and must never carry over to

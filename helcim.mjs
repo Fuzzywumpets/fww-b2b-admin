@@ -62,7 +62,7 @@ function createTimeoutSignal(timeoutMs) {
 export async function helcimRequest(path, {
   method = 'GET', body, timeoutMs = DEFAULT_TIMEOUT_MS,
   retry429DelaysMs = [], delayImpl = ms => new Promise(resolve => setTimeout(resolve, ms)),
-  env = process.env, fetchImpl = globalThis.fetch,
+  env = process.env, fetchImpl = globalThis.fetch, beforeDispatch,
 } = {}) {
   if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//')) {
     throw new TypeError('Helcim API path must be root-relative');
@@ -75,7 +75,11 @@ export async function helcimRequest(path, {
     const timeout = createTimeoutSignal(timeoutMs);
     const releaseSlot = await acquireHelcimCallSlot();
     try {
+      // DEPENDS: Admin rechecks the generation after the slot wait, on every
+      // explicit rejection retry and on the address fallback. No await before fetch.
+      if (mutating) beforeDispatch?.();
       const response = await fetchImpl(requestUrl, {
+        redirect: 'error',
         method,
         headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'api-token': token },
         body: body === undefined ? undefined : JSON.stringify(body),
@@ -88,7 +92,8 @@ export async function helcimRequest(path, {
         }
         throw new HelcimApiError(`Helcim API request failed with HTTP ${response.status}`, {
           status: response.status,
-          outcomeUnknown: mutating && response.status >= 500,
+          // Only definitive API rejections can release a payable-invoice claim.
+          outcomeUnknown: mutating && ![400,401,403,404,422,429].includes(response.status),
         });
       }
       const contentType = response.headers.get('content-type') || '';
@@ -234,10 +239,16 @@ export async function createCreditCardInvoice({ payload, amountCents: itemizedCe
   }
   if (!response) response = await post(body);
   const invoice = response.data?.invoice || response.data;
-  if (!invoice?.invoiceId || !invoice?.token) {
+  // Validate scalars before coercion: even a parsed HTTP 200 can carry
+  // nonprimitive or conflicting data. Do not treat it as proof of rejection.
+  if (!((typeof invoice?.invoiceId === 'string' && /^[1-9]\d{0,19}$/.test(invoice.invoiceId)) ||
+        (Number.isSafeInteger(invoice?.invoiceId) && invoice.invoiceId > 0)) ||
+      typeof invoice.token !== 'string' || !invoice.token.trim()) {
     throw new HelcimApiError('Helcim invoice response was missing invoiceId or token', { outcomeUnknown: true });
   }
-  if (invoice.amount != null && Math.round(Number(invoice.amount) * 100) !== amountCents) {
+  if (invoice.amount != null &&
+      (!['string','number'].includes(typeof invoice.amount) ||
+       !/^\d+(?:\.\d+)?$/.test(String(invoice.amount)) || Number(invoice.amount) !== amountCents / 100)) {
     throw new HelcimApiError('Helcim created an invoice with an unexpected amount', { outcomeUnknown: true });
   }
   const { subdomainUrl } = readConfig(options.env || process.env);
