@@ -218,7 +218,12 @@ await test('ORDER_MARK_AS_PAID_MUTATION selects what the notice needs and is the
   assert.match(ORDER_MARK_AS_PAID_MUTATION, /currentTotalPriceSet\{ presentmentMoney\{ amount currencyCode \} \}/);
   assert.match(ORDER_MARK_AS_PAID_MUTATION, /userErrors\{ field message \}/);
   const server = (await import('node:fs')).readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
-  assert.ok(server.includes('shopifyFetch(ORDER_MARK_AS_PAID_MUTATION,'), 'POST /orders/:id/mark-paid must use the shared document, not its own copy');
+  // DEPENDS: server.mjs must keep the shared document and recheck each hold.
+  const single = server.slice(server.indexOf("app.post('/orders/:id/mark-paid'"),server.indexOf("app.post('/orders/:id/note'"));
+  assert.ok(single.includes('guardedCollectionFetch(req.adminSession)(ORDER_MARK_AS_PAID_MUTATION,'),
+    'single Mark Paid must send the shared document through the last-moment hold check');
+  assert.match(server, /bulkMarkOrdersPaid\(\{\s*shopifyFetch: guardedCollectionFetch\(req.adminSession\)/,
+    'bulk Mark Paid must recheck each selection using the same guard');
 });
 
 console.log(`\n  ${passed} passed, ${failed} failed`);
