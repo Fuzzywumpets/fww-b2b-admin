@@ -286,28 +286,6 @@ await test('GET /orders/9999 returns 404 for non-existent order', async () => {
   assert.equal(res.status, 404);
 });
 
-await test('POST /orders/1001/mark-paid redirects to order detail', async () => {
-  const cookie = await seedSession();
-  const res = await fetch(`${BASE}/orders/1001/mark-paid`, {
-    method: 'POST', headers: { Cookie: cookie }, redirect: 'manual',
-  });
-  assert.equal(res.status, 302);
-  assert.ok(res.headers.get('location')?.includes('/orders/1001'));
-});
-
-// ALEX 2026-10-27: Mark Paid must leave a visible "marked paid manually" trail. It goes in the Admin-only note
-// (never the Shopify note, which holds customer instructions) and the order history reads "manually" too.
-await test('POST /orders/1001/mark-paid leaves a "Marked paid manually by <who>" line in the Admin-only note and says so in the history', async () => {
-  const cookie = await seedSession();
-  const html = await (await fetch(`${BASE}/orders/1001`, { headers: { Cookie: cookie } })).text();
-  assert.match(html, /Marked paid manually by alex@fuzzywumpets\.com/, 'Admin-only note line missing');
-  const internal = html.match(/aria-label="B2B Admin-only note">([\s\S]*?)<\/textarea>/)?.[1] || '';
-  assert.ok(internal.includes('Marked paid manually by'), 'the line must be in the Admin-only note box, not elsewhere: ' + internal.slice(0, 200));
-  const shopifyNote = html.match(/aria-label="Shopify order note">([\s\S]*?)<\/textarea>/)?.[1] || '';
-  assert.ok(!/Marked paid manually/.test(shopifyNote), 'the Shopify (customer-instruction) note must not be touched');
-  assert.ok(html.includes('marked the order paid manually'), 'order history should say "manually"');
-});
-
 await test('POST /orders/1001/note saves note and redirects', async () => {
   const cookie = await seedSession();
   const res = await fetch(`${BASE}/orders/1001/note`, {
@@ -2210,6 +2188,42 @@ await test('POST /orders/1001/send-credit-card-invoice requires auth', async () 
   });
   assert.equal(res.status, 302);
   assert.ok(res.headers.get('location')?.includes('/login'));
+});
+
+// DEPENDS: the API suite shares #1001 across phases. Invoice the edited order
+// while it is still pending, then mark it paid and verify even a stale resend
+// is refused. The other paid-note tests use separate bulk fixtures.
+await test('POST /orders/1001/mark-paid redirects to order detail', async () => {
+  const cookie = await seedSession();
+  const res = await fetch(`${BASE}/orders/1001/mark-paid`, {
+    method: 'POST', headers: { Cookie: cookie }, redirect: 'manual',
+  });
+  assert.equal(res.status, 302);
+  assert.ok(res.headers.get('location')?.includes('/orders/1001'));
+});
+
+// ALEX 2026-10-27: Mark Paid must leave a visible "marked paid manually" trail. It goes in the Admin-only note
+// (never the Shopify note, which holds customer instructions) and the order history reads "manually" too.
+await test('POST /orders/1001/mark-paid leaves a "Marked paid manually by <who>" line in the Admin-only note and says so in the history', async () => {
+  const cookie = await seedSession();
+  const html = await (await fetch(`${BASE}/orders/1001`, { headers: { Cookie: cookie } })).text();
+  assert.match(html, /Marked paid manually by alex@fuzzywumpets\.com/, 'Admin-only note line missing');
+  const internal = html.match(/aria-label="B2B Admin-only note">([\s\S]*?)<\/textarea>/)?.[1] || '';
+  assert.ok(internal.includes('Marked paid manually by'), 'the line must be in the Admin-only note box, not elsewhere: ' + internal.slice(0, 200));
+  const shopifyNote = html.match(/aria-label="Shopify order note">([\s\S]*?)<\/textarea>/)?.[1] || '';
+  assert.ok(!/Marked paid manually/.test(shopifyNote), 'the Shopify (customer-instruction) note must not be touched');
+  assert.ok(html.includes('marked the order paid manually'), 'order history should say "manually"');
+});
+
+await test('a paid order no longer offers or sends the linked invoice', async () => {
+  const cookie = await seedSession();
+  const html = await (await fetch(`${BASE}/orders/1001`, { headers: { Cookie: cookie } })).text();
+  assert.doesNotMatch(html, />Send Credit Card Invoice<\/button>/);
+  const res = await fetch(`${BASE}/orders/1001/send-credit-card-invoice`, {
+    method: 'POST', headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+  });
+  assert.equal(res.status, 409);
+  assert.equal((await res.json()).ok, false);
 });
 
 // ── Phase 14D: Visible notes proxy ──────────────────────────────────────────

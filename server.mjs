@@ -2635,6 +2635,8 @@ function renderOrderDetail(session, order, flash, flashMsg, { resumeEdit = false
   const cardReceipt = cardReturns.get(order.id);
   const cancelHeld = hasCancellation(order.id);
   const collectionHeld = cardReceipt || cancelHeld || order.cancelledAt;
+  // SYNC: the invoice POST checks the same closed financial states after its fresh read.
+  const invoiceUnavailable = collectionHeld || invoicePaymentClosed(order, helcimInvoice);
   const isPaid   = order.displayFinancialStatus === 'PAID';
   // Second build (Build C): outstanding balance for the Record-payment button + modal prefill.
   // Prefer the authoritative totalOutstandingSet from Shopify; fall back to a status-derived
@@ -3423,7 +3425,7 @@ function renderOrderDetail(session, order, flash, flashMsg, { resumeEdit = false
         <button class="btn btn-secondary" onclick="toggleFulfillModal(true)">Fulfill items</button>
         <button class="btn btn-ghost" onclick="toggleDiscountModal(true)">Apply discount</button>
         <button class="btn btn-secondary" onclick="toggleInvoiceModal(true)">Generate Invoice</button>
-        ${collectionHeld ? '' : '<button type="button" class="btn btn-secondary" onclick="toggleCcInvoiceModal(true)">Send Credit Card Invoice</button>'}
+        ${invoiceUnavailable ? '' : '<button type="button" class="btn btn-secondary" onclick="toggleCcInvoiceModal(true)">Send Credit Card Invoice</button>'}
         <form method="POST" action="/orders/${h(numId)}/xero/sync" style="display:inline">
           <button class="btn btn-ghost" title="Create or refresh Xero invoice for this order">${xeroMap?.status === 'synced' ? '✓ Xero synced' : 'Sync to Xero'}</button>
         </form>
@@ -6963,6 +6965,11 @@ app.post('/orders/:id/shipping-address', requireAuth, async (req, res) => {
   res.redirect(`/orders/${numId}?success=address_saved`);
 });
 
+function invoicePaymentClosed(order, invoice) {
+  return ['PAID','REFUNDED','PARTIALLY_REFUNDED','VOIDED'].includes(order.displayFinancialStatus) ||
+    !!invoice?.paid_state || invoice?.helcim_status === 'PAID';
+}
+
 // WHAT: creates (or reuses) a DUE Helcim invoice for the order's exact outstanding balance, then asks the Portal to email its secure online-payment link via Gmail (From help@, Reply-To wholesale@fuzzywumpets.com — the Portal owns the identity) when the Portal understands `creditCardInvoice` (no forced "Re:" subject prefix), via Re:amaze on an older Portal.
 // BODY (reconcile 2026-11-08, lib/helcim-invoice-payload.mjs planHelcimInvoice): one balance-due line by default (production since 2026-10-26); main's exact itemized body (PR #38) only when HELCIM_ITEMIZED_INVOICES=1 AND the order reconciles to the cent, otherwise the balance line again (fallbackReason is audited).
 // CHANGE-GUARD: the durable creation claim (db.mjs helcim_invoice_claims, from main) MUST precede the non-idempotent Invoice API POST, and helcim_invoice_map MUST be written before email. Ambiguous remote outcomes retain the claim; delivery retries reuse the mapped invoice. JSON callers receive a non-2xx on every failure; form callers receive a truthful warning flash.
@@ -6979,8 +6986,7 @@ app.post('/orders/:id/send-credit-card-invoice', requireAuth, holdCollection, as
   // DEPENDS: claimNewPayableInvoice rechecks the cancellation inside the write
   // transaction. Also guard resends and orders canceled outside Admin.
   if (!/^[1-9]\d*$/.test(numId) || order.id !== shopifyOrderGid(numId) ||
-      (MOCK ? order.cancelledAt : order.cancelledAt !== null) || collectionBlocked(numId) ||
-      ['PAID','REFUNDED','PARTIALLY_REFUNDED','VOIDED'].includes(order.displayFinancialStatus)) {
+      (MOCK ? order.cancelledAt : order.cancelledAt !== null) || collectionBlocked(numId)) {
     return fail(409, 'Check cancellation and payment status before sending a card invoice.');
   }
   if (getSession(req.adminSession.sid)?.email !== req.adminSession.email) return res.sendStatus(403);
@@ -7007,7 +7013,7 @@ app.post('/orders/:id/send-credit-card-invoice', requireAuth, holdCollection, as
   const orderGid = shopifyOrderGid(numId);
   let invoice = getHelcimInvoiceMap(orderGid);
   const reused = !!invoice;
-  if (invoice && (invoice.paid_state || invoice.helcim_status === 'PAID')) {
+  if (invoicePaymentClosed(order, invoice)) {
     return fail(409, 'Check the existing Helcim payment before attempting delivery.');
   }
   if (invoice && (Math.round(Number(invoice.amount) * 100) !== amountCents || invoice.currency !== currency)) {
