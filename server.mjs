@@ -8,7 +8,9 @@
  * Phase 6: Product CSV + image ZIP exports.
  */
 import express from 'express';
-import { cardReturns } from './db.mjs';
+import {
+  cardReturns, hasCancellation, claimCancellation, releaseRejectedCancellation, claimNewPayableInvoice,
+} from './db.mjs';
 import { cardOperator, returnPanel, installReturns } from './lib/return-routes.mjs';
 import crypto from 'node:crypto';
 import path from 'node:path';
@@ -1625,7 +1627,7 @@ function summarizeAudit(action, afterJson) {
       const method = after.paymentMethod ? ` via ${after.paymentMethod}` : '';
       return `recorded a manual payment of ${amt}${method}`;
     }
-    case 'order_cancel':           return `canceled the order${after.reason ? ` (${String(after.reason).toLowerCase()})` : ''}`;
+    case 'order_cancel':           return `${after.jobId ? 'requested cancellation of' : 'canceled'} the order${after.reason ? ` (${String(after.reason).toLowerCase()})` : ''}`;
     case 'create_order':           return `created the order${after.lineItemCount ? ` (${after.lineItemCount} line${after.lineItemCount === 1 ? '' : 's'})` : ''}`;
     case 'order_fulfill':          return `recorded a fulfillment${after.trackingNumber ? ` (tracking ${after.trackingNumber})` : ''}`;
     case 'partial_invoice_created':return `issued invoice ${after.letter || ''}${after.type ? ` (${String(after.type).replace(/_/g, ' ')})` : ''}${after.total != null ? ` for ${fmtMoney(after.total)}` : ''}`.replace(/\s+/g, ' ').trim();
@@ -2631,6 +2633,8 @@ function renderOrderDetail(session, order, flash, flashMsg, { resumeEdit = false
   // failed Re:amaze delivery can expose the existing invoice for recovery without creating another.
   const helcimInvoice = getHelcimInvoiceMap(shopifyOrderGid(numId));
   const cardReceipt = cardReturns.get(order.id);
+  const cancelHeld = hasCancellation(order.id);
+  const collectionHeld = cardReceipt || cancelHeld || order.cancelledAt;
   const isPaid   = order.displayFinancialStatus === 'PAID';
   // Second build (Build C): outstanding balance for the Record-payment button + modal prefill.
   // Prefer the authoritative totalOutstandingSet from Shopify; fall back to a status-derived
@@ -2643,7 +2647,7 @@ function renderOrderDetail(session, order, flash, flashMsg, { resumeEdit = false
     // when Shopify's authoritative totalOutstandingSet is absent (e.g. MOCK fixtures).
     return Math.max(0, deriveCurrentOrderTotals(order).total || 0);
   })();
-  const canRecordPayment = !cardReceipt && !isPaid && outstanding > 0;
+  const canRecordPayment = !collectionHeld && !isPaid && outstanding > 0;
   // Xero map (read from SQLite)
   const xeroMap  = getXeroMap(numId);
   // Partial invoices (read from SQLite)
@@ -2956,7 +2960,10 @@ function renderOrderDetail(session, order, flash, flashMsg, { resumeEdit = false
     // drop the banner for any in-flight redirect.
     : flash === 'partial_invoice_created'
     ? `<div class="alert alert-success">Invoice generated for ${h(order.name || ('#' + numId))}.</div>`
-    : flash === 'order_canceled' ? `<div class="alert alert-success">Order canceled.</div>` : flash === 'cancel_failed' ? `<div class="alert alert-warning">Cancel failed: ${h(flashMsg || 'see logs')}</div>` : flash === 'edit_failed'
+    : flash === 'order_canceled' ? `<div class="alert alert-success">Order canceled.</div>`
+    : flash === 'order_cancel_queued' ? '<div class="alert alert-success">Cancellation submitted. Check Shopify for completion.</div>'
+    : flash === 'cancel_uncertain' ? '<div class="alert alert-warning">Shopify did not confirm cancellation. Check Shopify before taking further action. Do not retry.</div>'
+    : flash === 'cancel_failed' ? `<div class="alert alert-warning">Cancel failed: ${h(flashMsg || 'see logs')}</div>` : flash === 'edit_failed'
     ? `<div class="alert alert-warning">Order edit failed — nothing was saved. ${flashMsg ? h(flashMsg) : 'Check server logs.'}</div>`
     : flash === 'fulfillment_failed' || flash === 'discount_failed'
     ? `<div class="alert alert-warning">Action failed — ${flashMsg ? h(flashMsg) : 'check server logs.'}</div>`
@@ -3405,7 +3412,7 @@ function renderOrderDetail(session, order, flash, flashMsg, { resumeEdit = false
         </p>
       </div>
       <div class="detail-header-actions">
-        ${!cardReceipt && !isPaid ? `<form method="POST" action="/orders/${h(numId)}/mark-paid" style="display:inline">
+        ${!collectionHeld && !isPaid ? `<form method="POST" action="/orders/${h(numId)}/mark-paid" style="display:inline">
           <button class="btn btn-success" onclick="return confirm('Mark ${h(order.name)} as paid?')">Mark Paid</button>
         </form>` : ''}
         ${canRecordPayment ? `<button type="button" class="btn btn-success" onclick="toggleRecordPaymentModal(true)" title="Record a manual payment (check, ACH, cash, etc.)">Record payment</button>` : ''}
@@ -3416,11 +3423,12 @@ function renderOrderDetail(session, order, flash, flashMsg, { resumeEdit = false
         <button class="btn btn-secondary" onclick="toggleFulfillModal(true)">Fulfill items</button>
         <button class="btn btn-ghost" onclick="toggleDiscountModal(true)">Apply discount</button>
         <button class="btn btn-secondary" onclick="toggleInvoiceModal(true)">Generate Invoice</button>
-        ${cardReceipt ? '' : '<button type="button" class="btn btn-secondary" onclick="toggleCcInvoiceModal(true)">Send Credit Card Invoice</button>'}
+        ${collectionHeld ? '' : '<button type="button" class="btn btn-secondary" onclick="toggleCcInvoiceModal(true)">Send Credit Card Invoice</button>'}
         <form method="POST" action="/orders/${h(numId)}/xero/sync" style="display:inline">
           <button class="btn btn-ghost" title="Create or refresh Xero invoice for this order">${xeroMap?.status === 'synced' ? '✓ Xero synced' : 'Sync to Xero'}</button>
         </form>
-        ${order.cancelledAt ? `<span class="badge badge-danger">CANCELED ${fmtDate(order.cancelledAt)}</span>` : `
+        ${order.cancelledAt ? `<span class="badge badge-danger">CANCELED ${fmtDate(order.cancelledAt)}</span>`
+          : cancelHeld ? '<span class="badge badge-danger">Cancellation requested. Check Shopify before collecting payment.</span>' : `
         <button type="button" class="btn btn-ghost" style="color:#c00" onclick="toggleCancelModal(true)" title="Cancel this order">Cancel order</button>`}
       </div>
     </div>
@@ -6634,9 +6642,12 @@ function notePaidManually(numId, email) {
 // INVARIANT(S): ids may arrive as a single value or array — normalized via Array.isArray(ids) ? ids : [ids]. Unlike the single mark-paid route, this bulk path does NOT trigger Xero payment recording — a known asymmetry, which is exactly why an unread userError here would have no second system to catch it.
 // DEPENDS: a confirmed or uncertain return permanently holds payment collection
 // on that order, including stale tabs and the bulk action.
-const hasCardReturn = id => !!cardReturns.get(shopifyOrderGid(String(id)));
-const holdCollection = (req,res,next) => hasCardReturn(req.params.id)
-  ? res.status(409).send('A card return exists. Check the order before collecting another payment.') : next();
+const collectionBlocked = id => {
+  const gid = shopifyOrderGid(String(id));
+  return !!cardReturns.get(gid) || hasCancellation(gid);
+};
+const holdCollection = (req,res,next) => collectionBlocked(req.params.id)
+  ? res.status(409).send('A return or cancellation exists. Check the order before collecting another payment.') : next();
 app.post('/orders/bulk', requireAuth, async (req, res) => {
   const { action, ids } = req.body;
   const idList = Array.isArray(ids) ? ids : (ids ? [ids] : []);
@@ -6645,7 +6656,7 @@ app.post('/orders/bulk', requireAuth, async (req, res) => {
   // now say so and change nothing. renderOrdersList renders the three codes below; keep them in step.
   if (!idList.length) return res.redirect('/orders?error=mark_paid_none');
   if (action !== 'mark-paid') return res.redirect('/orders?error=bulk_unknown_action');
-  if (idList.some(hasCardReturn)) return res.status(409).send('Deselect orders with a card return before marking paid. No orders were changed.');
+  if (idList.some(collectionBlocked)) return res.status(409).send('Deselect orders with a card return or cancellation before marking paid. No orders were changed.');
 
   let paid = [], failed = [], statuses = {}, paidOrders = {}, clearedBalances = {};
   if (MOCK) {
@@ -6965,6 +6976,14 @@ app.post('/orders/:id/send-credit-card-invoice', requireAuth, holdCollection, as
   const fail = (status, message) => wantsJson
     ? res.status(status).json({ ok: false, error: message })
     : res.redirect(`/orders/${numId}?success=credit_card_invoice_failed&msg=${encodeURIComponent(message)}`);
+  // DEPENDS: claimNewPayableInvoice rechecks the cancellation inside the write
+  // transaction. Also guard resends and orders canceled outside Admin.
+  if (!/^[1-9]\d*$/.test(numId) || order.id !== shopifyOrderGid(numId) ||
+      (MOCK ? order.cancelledAt : order.cancelledAt !== null) || collectionBlocked(numId) ||
+      ['PAID','REFUNDED','PARTIALLY_REFUNDED','VOIDED'].includes(order.displayFinancialStatus)) {
+    return fail(409, 'Check cancellation and payment status before sending a card invoice.');
+  }
+  if (getSession(req.adminSession.sid)?.email !== req.adminSession.email) return res.sendStatus(403);
   const customerEmail = order.customer?.email;
   if (!customerEmail) return fail(400, 'This order has no customer email address.');
 
@@ -6988,6 +7007,9 @@ app.post('/orders/:id/send-credit-card-invoice', requireAuth, holdCollection, as
   const orderGid = shopifyOrderGid(numId);
   let invoice = getHelcimInvoiceMap(orderGid);
   const reused = !!invoice;
+  if (invoice && (invoice.paid_state || invoice.helcim_status === 'PAID')) {
+    return fail(409, 'Check the existing Helcim payment before attempting delivery.');
+  }
   if (invoice && (Math.round(Number(invoice.amount) * 100) !== amountCents || invoice.currency !== currency)) {
     return fail(409, `The existing Helcim invoice is for ${fmtMoney(invoice.amount)} ${invoice.currency}, but the current balance is ${fmtMoney(outstanding)} ${currency}. Resolve the existing invoice in Helcim before sending another.`);
   }
@@ -7002,7 +7024,7 @@ app.post('/orders/:id/send-credit-card-invoice', requireAuth, holdCollection, as
 
   try {
     if (!invoice) {
-      const claim = claimHelcimInvoiceCreation(orderGid, { invoiceNumber, amountCents, currency });
+      const claim = claimNewPayableInvoice(orderGid, { invoiceNumber, amountCents, currency });
       if (!claim.acquired) {
         return fail(409, `Helcim invoice creation for ${invoiceNumber} is already in progress or has an uncertain outcome. Reconcile that invoice number in Helcim before retrying.`);
       }
@@ -7035,6 +7057,9 @@ app.post('/orders/:id/send-credit-card-invoice', requireAuth, holdCollection, as
       url: invoice.url, note: staffNote, addedBy: req.adminSession.email,
       invoiceId: invoice.invoice_id, invoiceNumber: invoice.invoice_number,
     });
+    if (getSession(req.adminSession.sid)?.email !== req.adminSession.email || collectionBlocked(numId)) {
+      return fail(409, 'Invoice delivery held. Check the session and payment status.');
+    }
     const delivery = MOCK
       ? { ok: true, email: { sent: true, via: 'mock' } }
       : await callPortalInternal('POST', '/__internal__/visible-note', portalPayload);
@@ -9285,8 +9310,8 @@ app.post('/orders/:id/discount', requireAuth, async (req, res) => {
 
 // Cancel order (calls Shopify orderCancel mutation)
 // WHAT: cancels an order via Shopify orderCancel; body flags restock/refund/notify are the literal string '1'; reason defaults to 'OTHER'.
-// CHANGE-GUARD: orderCancel runs async server-side (returns job{id}) — userErrors are checked but a returned job is NOT polled, so a queued-but-failed cancel still redirects success; reason must be a valid OrderCancelReason enum value.
-// INVARIANT(S): MOCK path only sets cancelledAt override; real path always passes a staffNote crediting session.email; error redirect truncates err.message to 200 chars.
+// CHANGE-GUARD: Shopify returns a queued job. An accepted or ambiguous result
+// must hold both repeat cancellation and new payment links through restarts.
 app.post('/orders/:id/cancel', requireAuth, async (req, res) => {
   const numId   = req.params.id;
   const session = req.adminSession;
@@ -9296,14 +9321,14 @@ app.post('/orders/:id/cancel', requireAuth, async (req, res) => {
   // DEPENDS: Shopify only recorded the manual sale. Cancel must never stand in for returning card funds.
   if (!/^[1-9]\d*$/.test(numId)) return res.sendStatus(400);
   const cancelGid = shopifyOrderGid(numId);
-  const invoice = getHelcimInvoiceMap(cancelGid);
-  const receipt = cardReturns.get(cancelGid);
-  // A DUE snapshot can predate a Portal payment. Even an unpaid link can be used
-  // during cancellation. Do not orphan a payable invoice or an unresolved creation.
-  if (getHelcimInvoiceClaim(cancelGid) || ((invoice || receipt) && (refund || receipt?.phase !== 'complete'))) {
+  const notify = req.body.notify === '1';
+  const intent = crypto.randomUUID();
+  const digest = crypto.createHash('sha256').update(JSON.stringify([cancelGid, reason, restock, refund, notify, session.email])).digest('hex');
+  const claim = claimCancellation(cancelGid, {refund, actor:session.email, intent, digest});
+  if (claim === 'held') return res.status(409).send('Cancellation already requested. Check Shopify. Do not retry.');
+  if (claim !== 'claimed') {
     return res.status(409).send('Resolve the Helcim invoice first. Check for payment and return any paid balance before canceling. An outstanding or uncertain link requires manual review.');
   }
-  const notify  = req.body.notify === '1';
 
   if (MOCK) {
     const order = getMockOrder(numId);
@@ -9332,14 +9357,23 @@ app.post('/orders/:id/cancel', requireAuth, async (req, res) => {
       restock,
       notify,
       staffNote: `Canceled via FWW admin by ${session.email}`,
-    });
-    const errs = result.data?.orderCancel?.userErrors || [];
-    if (errs.length) throw new Error(errs.map(e => e.message).join(', '));
-    auditLog(session.email, 'order_cancel', orderId, null, { reason, restock, refund, notify });
-    res.redirect(`/orders/${numId}?success=order_canceled`);
+    }, {redirect:'error'});
+    const cancel = result.data?.orderCancel;
+    const errors = cancel?.userErrors;
+    if (cancel?.job === null && Array.isArray(errors) && errors.length &&
+        errors.every(e => typeof e?.message === 'string' && e.message.trim())) {
+      releaseRejectedCancellation(orderId, intent);
+      const message = errors.map(e => e.message).join(', ').slice(0, 200);
+      return res.redirect(`/orders/${numId}?error=cancel_failed&msg=${encodeURIComponent(message)}`);
+    }
+    if (!Array.isArray(errors) || errors.length || !/^gid:\/\/shopify\/Job\/.+/.test(cancel?.job?.id ?? '')) {
+      throw new Error('Unconfirmed cancellation');
+    }
+    auditLog(session.email, 'order_cancel', orderId, null, { reason, restock, refund, notify, jobId:cancel.job.id, intent });
+    res.redirect(`/orders/${numId}?success=order_cancel_queued`);
   } catch (err) {
-    console.error('order cancel error:', err.message);
-    res.redirect(`/orders/${numId}?error=cancel_failed&msg=${encodeURIComponent(err.message.slice(0, 200))}`);
+    console.error('Shopify cancellation needs review', numId, intent, err.name);
+    res.redirect(`/orders/${numId}?error=cancel_uncertain`);
   }
 });
 

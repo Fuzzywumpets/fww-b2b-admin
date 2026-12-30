@@ -150,8 +150,8 @@ fi
 #    B2B_ADMIN_MOCK), proves the old row survives, the migration is a no-op the second time, the previous release's SQL still runs, and
 #    the claim / state / poll-list SQL behaves.
 # The route + order-page strip + audit trail are covered over HTTP at the end of test/api.test.mjs (MOCK, via POST /__test__/helcim-paid/:id).
-# DEPENDS: the returns API tests use their own isolated mock process.
-node --test test/return-http.test.mjs test/return-flow.test.mjs test/helcim-return.test.mjs test/shopify-return.test.mjs || UNIT_FAIL=$?
+# DEPENDS: returns HTTP suites isolate providers in their own mock processes.
+node --test test/returns-cancel.test.mjs test/return-http.test.mjs test/return-flow.test.mjs test/helcim-return.test.mjs test/shopify-return.test.mjs || UNIT_FAIL=$?
 if [ -f test/helcim-reconcile.test.mjs ]; then
   echo ""
   echo "── Unit: Helcim paid sync rules (standalone, no server) ──"

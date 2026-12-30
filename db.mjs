@@ -97,6 +97,16 @@ db.exec(`
     updated_at INTEGER NOT NULL
   );
 
+  -- DEPENDS: server.mjs must reserve cancellation before the asynchronous Shopify
+  -- job. Separate from invoice claims so an invoice unlock cannot clear this hold.
+  CREATE TABLE IF NOT EXISTS order_cancel_claims (
+    order_id TEXT PRIMARY KEY NOT NULL,
+    intent_id TEXT UNIQUE NOT NULL,
+    payload_digest TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+
   CREATE TABLE IF NOT EXISTS dropship_config_cache (
     customer_id TEXT PRIMARY KEY,
     enabled INTEGER NOT NULL DEFAULT 0,
@@ -633,6 +643,40 @@ export function auditLog(email, action, target, before, after) {
 export function getHelcimInvoiceMap(orderId) {
   return db.prepare('SELECT * FROM helcim_invoice_map WHERE order_id = ?').get(String(orderId)) || null;
 }
+
+// Both paths take SQLite's writer lock before reading competing claims. A stale
+// order read, another connection or a restart cannot reopen an accepted job.
+// DEPENDS: server.mjs permits only a non-refunding cancellation after a verified return.
+export function hasCancellation(orderId) {
+  return !!db.prepare('SELECT 1 FROM order_cancel_claims WHERE order_id = ?').get(orderId);
+}
+
+export const claimCancellation = db.transaction((orderId, { refund, actor, intent, digest }) => {
+  if (hasCancellation(orderId)) return 'held';
+  const receipt = cardReturns.get(orderId);
+  if (getHelcimInvoiceClaim(orderId) ||
+      ((getHelcimInvoiceMap(orderId) || receipt) && (refund || receipt?.phase !== 'complete'))) {
+    return 'invoice';
+  }
+  db.prepare(`INSERT INTO order_cancel_claims (order_id,intent_id,payload_digest,actor,created_at)
+    VALUES (?,?,?,?,?)`).run(orderId, intent, digest, actor, Date.now());
+  return 'claimed';
+}).immediate;
+
+// Release only on explicit Shopify rejection with no job. Never on timeout.
+export function releaseRejectedCancellation(orderId, intent) {
+  if (db.prepare('DELETE FROM order_cancel_claims WHERE order_id=? AND intent_id=?')
+    .run(orderId, intent).changes !== 1) throw new Error('Cancellation claim changed.');
+}
+
+// DEPENDS: invoice creation and cancellation are mutually exclusive. The existing
+// low-level claim primitive is also used by fixtures to exercise claim consumption.
+export const claimNewPayableInvoice = db.transaction((orderId, metadata) => {
+  if (hasCancellation(orderId) || getHelcimInvoiceMap(orderId) || cardReturns.get(orderId)) {
+    return { acquired: false };
+  }
+  return claimHelcimInvoiceCreation(orderId, metadata);
+}).immediate;
 
 // WHAT: durably elects one caller to perform an Invoice API POST for an order.
 // CHANGE-GUARD: Invoice API creation has no documented idempotency header; never replace this with
