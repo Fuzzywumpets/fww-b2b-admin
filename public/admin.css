@@ -95,6 +95,9 @@ body {
   min-width: 0;
 }
 
+/* DEPENDS: layout's mobile menu and the order address editor use native disclosure.
+   A closed disclosure must have no layout or pointer targets except its summary. */
+details:not([open]) > :not(summary) { display: none !important; }
 .mobile-nav-menu { display: none; position: relative; }
 .mobile-nav-menu summary {
   min-width: 44px;
@@ -679,7 +682,7 @@ body {
   gap: 0.5rem;
   flex-wrap: wrap;
 }
-.detail-header-actions { display: flex; gap: 0.625rem; flex-shrink: 0; } /* 8.75px: see the 8px destructive floor note at the end */
+.detail-header-actions { display: flex; gap: 0.625rem; flex-wrap: wrap; min-width: 0; max-width: 100%; } /* 8.75px: see the 8px destructive floor note at the end */
 .product-detail-actions { gap: 1rem; align-items: center; }
 .product-detail-actions form { border-left: 1px solid var(--gray-300); padding-left: 1rem; }
 

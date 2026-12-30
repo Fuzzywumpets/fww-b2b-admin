@@ -4588,7 +4588,7 @@ function renderOrderDetail(session, order, flash, flashMsg, { resumeEdit = false
             <span class="text-muted" style="font-size:11px;font-weight:600;color:#a32d2d">stored only here · not in Shopify</span>
           </div>
           <form method="POST" action="/orders/${h(numId)}/internal-note" style="margin-top:10px">
-            <div class="alert alert-warning" style="margin-bottom:10px">Shopify does not allow apps to create timeline comments after an edit. To add one now, <a href="${h(shopifyAdminOrderUrl)}" target="_blank" rel="noopener">open this order in Shopify ↗</a>.</div>
+            <div class="alert alert-warning" style="margin-bottom:10px">Shopify does not allow apps to create timeline comments after an edit. To add one now, <a href="${h(shopifyAdminOrderUrl)}" target="_blank" rel="noopener" class="link widget-link">open this order in Shopify ↗</a>.</div>
             <textarea name="note" class="textarea" rows="3" placeholder="Private note stored only in B2B Admin…" aria-label="B2B Admin-only note">${h(order.internalNote||'')}</textarea>
             <div style="margin-top:0.5rem;display:flex;gap:8px;align-items:center">
               <button type="submit" class="btn btn-secondary btn-sm">Save in B2B Admin only</button>
