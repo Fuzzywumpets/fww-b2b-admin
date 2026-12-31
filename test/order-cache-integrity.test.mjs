@@ -17,6 +17,7 @@ process.env.B2B_ADMIN_MOCK = '1';
 const {
   upsertOrderLineItemsCache,
   upsertOrderCache,
+  upsertOrderAndLineItemsCache,
   upsertCustomerCache,
   listOrdersFromCache,
   getOutstandingBalanceForCustomer,
@@ -262,6 +263,74 @@ await test('write-through self-heals: the webhook/poller upsert (Shopify truth) 
   upsertOrderCache({ shopify_id: '7803', gid: 'gid://shopify/Order/7803', name: '#7803', customer_shopify_id: '9100', created_at: 1_700_000_000_000,
     financial_status: 'partially_paid', display_financial_status: 'partially_paid', total_price: 66.5 });
   assertEqual(listStatus('7803'), 'PARTIALLY_PAID');
+});
+
+// ── STALE-GUARD (2026-12-04): an older Shopify payload never overwrites a newer cached row ─────
+// Late webhook retries after the VPS outage replaced 2 newer cached rows with older payloads, because
+// upsertOrderCache was a blind INSERT OR REPLACE. Order + lines now carry updated_at ordering.
+
+const T_OLD = Date.parse('2026-12-01T10:00:00Z');
+const T_NEW = Date.parse('2026-12-04T09:00:00Z');
+function orderAt(id, updatedAt, extra = {}) {
+  return { shopify_id: id, gid: `gid://shopify/Order/${id}`, name: `#${id}`, customer_shopify_id: '9100',
+    created_at: 1_700_000_000_000, updated_at: updatedAt, ...extra };
+}
+
+await test('stale-guard: an older payload is ignored and the newer cached row survives whole', async () => {
+  assertEqual(upsertOrderCache(orderAt('7901', T_NEW, { financial_status: 'paid', fulfillment_status: 'FULFILLED',
+    total_price: 120, current_total: 110, note: 'newer', tags: ['b2b'] })), true, 'first write inserts');
+  assertEqual(upsertOrderCache(orderAt('7901', T_OLD, { financial_status: 'pending', fulfillment_status: 'UNFULFILLED',
+    total_price: 99, note: 'older', tags: [] })), false, 'an older updated_at must report "skipped"');
+  const row = getOrderFromCache('7901');
+  assertEqual(row.updated_at, T_NEW);
+  assertEqual(row.financial_status, 'PAID');
+  assertEqual(row.fulfillment_status, 'FULFILLED');
+  assertEqual(row.total_price, 120);
+  assertEqual(row.current_total, 110);
+  assertEqual(row.note, 'newer');
+  assertEqual(row.tags, 'b2b');
+});
+
+await test('stale-guard: a newer payload replaces the row, including columns it leaves empty', async () => {
+  upsertOrderCache(orderAt('7902', T_OLD, { financial_status: 'pending', note: 'old note', current_total: 50 }));
+  assertEqual(upsertOrderCache(orderAt('7902', T_NEW, { financial_status: 'paid' })), true);
+  const row = getOrderFromCache('7902');
+  assertEqual(row.updated_at, T_NEW);
+  assertEqual(row.financial_status, 'PAID');
+  assertEqual(row.note, null, 'same as the old REPLACE: a column the newer payload lacks is reset, not kept');
+  assertEqual(row.current_total, null);
+});
+
+await test('stale-guard: an equal updated_at (redelivery / poller re-read of the same version) still writes', async () => {
+  upsertOrderCache(orderAt('7903', T_NEW, { note: 'webhook' }));
+  assertEqual(upsertOrderCache(orderAt('7903', T_NEW, { note: 'poller', current_total: 42 })), true);
+  assertEqual(getOrderFromCache('7903').note, 'poller');
+  assertEqual(getOrderFromCache('7903').current_total, 42);
+});
+
+await test('stale-guard: a null updated_at on either side writes (freshness unknown = pre-guard behaviour)', async () => {
+  upsertOrderCache(orderAt('7904', T_NEW, { note: 'dated' }));
+  assertEqual(upsertOrderCache(orderAt('7904', null, { note: 'undated' })), true);
+  assertEqual(getOrderFromCache('7904').note, 'undated');
+  assertEqual(upsertOrderCache(orderAt('7904', T_OLD, { note: 'dated again' })), true, 'cached null => any payload writes');
+  assertEqual(getOrderFromCache('7904').updated_at, T_OLD);
+});
+
+await test('stale-guard: a stale payload does not replace the newer line items (webhook/backfill writer)', async () => {
+  const newLines = [{ line_id: '1', sku: 'NEW-1', title: 'New', quantity: 3, price: 10, vendor: 'Fuzzywumpets' }];
+  const oldLines = [
+    { line_id: '1', sku: 'OLD-1', title: 'Old', quantity: 1, price: 10, vendor: 'Fuzzywumpets' },
+    { line_id: '2', sku: 'OLD-2', title: 'Old 2', quantity: 1, price: 5, vendor: 'Fuzzywumpets' },
+  ];
+  assertEqual(upsertOrderAndLineItemsCache(orderAt('7905', T_NEW), newLines), true);
+  assertEqual(upsertOrderAndLineItemsCache(orderAt('7905', T_OLD), oldLines), false);
+  const skus = db.prepare('SELECT sku FROM order_line_items_cache WHERE order_shopify_id = ? ORDER BY sku').all('7905').map(r => r.sku);
+  assertEqual(JSON.stringify(skus), JSON.stringify(['NEW-1']), 'lines of the rejected payload must not land');
+  // A newer payload replaces both; an empty line set leaves the cached lines alone (as before).
+  assertEqual(upsertOrderAndLineItemsCache(orderAt('7905', T_NEW + 1000), oldLines), true);
+  assertEqual(countLines('7905'), 2);
+  assertEqual(upsertOrderAndLineItemsCache(orderAt('7905', T_NEW + 2000), []), true);
+  assertEqual(countLines('7905'), 2);
 });
 
 console.log(`\n  ${passed} passed, ${failed} failed`);
